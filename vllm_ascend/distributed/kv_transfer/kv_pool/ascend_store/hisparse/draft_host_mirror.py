@@ -2,6 +2,28 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Order shared Host bytes before the standard child-connector save hooks."""
 
+# =============================================================================
+# 【源码阅读导读】HiSparse draft Host 镜像保存 Hook
+#
+# 文件职责：
+#   在 AscendStore 批量保存前，把 draft 层 Host 镜像刷新到可保存状态。
+#
+# 在整体链路中的位置：
+#   AscendMultiConnector.wait_for_save 在 HiSparse+AscendStore 组合时调用。
+#
+# 阅读顺序 / 关键类：
+#   1. HiSparseDraftHostMirrorSaveHook；
+#   2. finish_draft_host_mirror_for_save；
+#   3. BulkSaveParticipant 协议。
+#
+# 关键概念：
+#   - draft Host mirror：draft 层的主机副本；
+#   - save hook：在 store 保存前完成镜像。
+#
+# 注意：
+#   - 顺序错误会导致 pool 保存到未完成的 draft KV。
+# =============================================================================
+
 from __future__ import annotations
 
 from collections.abc import Sequence

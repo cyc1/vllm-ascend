@@ -1,6 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 """P-side memfabric pull sending thread for SFA PD RD2H."""
 
+# =============================================================================
+# 【源码阅读导读】SFA Remote D2H 发送线程
+#
+# 文件职责：
+#   P 侧发送线程：在层写完成后发送 READ_READY/数据，并等待 D 的完成。
+#
+# 在整体链路中的位置：
+#   SfaRemoteD2HConnector 的 producer worker 使用。
+#
+# 阅读顺序 / 关键类：
+#   1. READ_READY 通知；
+#   2. 层数据发送；
+#   3. DONE/错误处理。
+#
+# 关键概念：
+#   - 层写事件必须早于通知；
+#   - P 只有在 D 确认后才能复用源 block。
+#
+# 注意：
+#   - 取消/失败路径要显式 drain。
+# =============================================================================
+
 from __future__ import annotations
 
 import queue

@@ -11,6 +11,26 @@ the shared machinery (key construction, store I/O helpers, session tracking)
 both planes call back into.
 """
 
+# =============================================================================
+# 【源码阅读导读】Layerwise plane 注册表
+#
+# 文件职责：
+#   根据 backend/layerwise_data_plane 选择 block_key/gva plane。
+#
+# 在整体链路中的位置：
+#   LayerwiseKVPoolWorker 初始化时使用。
+#
+# 阅读顺序 / 关键类：
+#   1. 注册表；
+#   2. get_plane。
+#
+# 关键概念：
+#   - plane 名称与 Backend.layerwise_data_plane 对应。
+#
+# 注意：
+#   - 新增 plane 时同时更新 backend 声明与注册表。
+# =============================================================================
+
 from __future__ import annotations
 
 from typing import TYPE_CHECKING

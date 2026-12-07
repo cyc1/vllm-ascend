@@ -1,6 +1,35 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compatibility entry for ordinary and SFA MooncakeConnectorV2 deployments."""
 
+# =============================================================================
+# 【源码阅读导读】Mooncake SFA 兼容连接器
+#
+# 文件职责：
+#   保持 MooncakeConnectorV2 配置名不变，在启用 sparse_kv_offload_config 时
+#   切换到 SFA/DSA 专用 scheduler/worker；否则退回普通 Pull/Push。
+#
+# 在整体链路中的位置：
+#   kv_transfer/__init__.py 把 MooncakeConnectorV2 注册到本类
+#     -> __new__ 判断 sparse offload 是否启用
+#     -> 普通场景返回 MooncakeConnectorV2/PullConnector
+#     -> SFA 场景返回本类，并在 _create_scheduler/_create_worker 中创建 SFA 实现。
+#
+# 阅读顺序 / 关键类：
+#   1. __new__：普通路径与 SFA 路径的分流；
+#   2. _uses_sparse_offload：读取 SparseKVOffloadConfig 并校验；
+#   3. _create_scheduler / _create_worker：SFA 实现注入；
+#   4. get_copy_sfa_slot_bindings / prepare_copy_sfa_decode：Copy-SFA 接口。
+#
+# 关键概念：
+#   - SFA：Sparse Flash Attention，主 KV 与 indexer KV 分组管理；
+#   - Copy-SFA：把 top-k 行复制到固定槽位，供后续 decode 复用；
+#   - sparse_kv_offload_config：Decode 侧主机池与 top-k buffer 配置。
+#
+# 注意：
+#   - SFA KV offload 要求 Pull 模式，禁止 use_layerwise；
+#   - P/D 必须使用相同的原始 prompt，不能追加 P 的首 token。
+# =============================================================================
+
 from typing import TYPE_CHECKING
 
 from vllm.config import VllmConfig
@@ -20,6 +49,9 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 
+# 【阅读提示】这个类本身很薄，核心是分流：
+# sparse offload 关闭时，行为与 MooncakeConnectorV2/PullConnector 完全一致；
+# 开启时，scheduler/worker 换成 SFA 专用实现，并禁用 use_layerwise。
 class MooncakeSFACompatibleConnector(MooncakePullConnector):
     """Keep the V2 config name while isolating optional SFA policy."""
 
@@ -55,6 +87,8 @@ class MooncakeSFACompatibleConnector(MooncakePullConnector):
             return MooncakeSFAConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
         return super()._create_worker(vllm_config, kv_cache_config)
 
+    # 【阅读提示】从 additional_config.sparse_kv_offload_config 读取配置并校验。
+    # 注意这里不能提前初始化 AscendConfig，否则会影响普通连接器的初始化生命周期。
     @staticmethod
     def _uses_sparse_offload(vllm_config: VllmConfig) -> bool:
         # Selection must not initialize shared Ascend configuration before

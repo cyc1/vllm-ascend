@@ -1,6 +1,44 @@
 # SPDX-License-Identifier: Apache-2.0
 """Mooncake V2 staging and landing into SFA-managed Host KV."""
 
+# =============================================================================
+# 【源码阅读导读】Mooncake SFA staging：用 HBM 窗口把远端 KV“落地”到 Host KV
+#
+# 文件职责：
+#   SFA/DSA 场景下，D 侧主 KV 由 SparseKVOffloadManager 管理在 Host 内存；但
+#   TransferEngine 只能 READ 到注册过的 HBM。本模块提供一块有界 HBM staging
+#   缓冲（窗口），先把远端页 READ 进窗口，再以 host_kv.land(...) 异步拷贝到
+#   Host KV 的目标位置，从而避免为每个 host 目标单独注册。
+#
+# 在整体链路中的位置：
+#   属于 D2RH/SFA 扩展，依赖 mooncake_sfa/transfer_targets.py 的
+#   DSAPDMooncakeTransferTarget / MooncakeKVRegistry；被 mooncake_sfa/worker.py
+#   的接收线程调用，也可由 V2 Pull worker 在检测到 offloaded 目标时使用。
+#   与 kv_p2p/mooncake/ 的普通 Pull 相比，只多了“staging + land”这一段。
+#
+# 阅读顺序 / 关键类：
+#   1. MooncakeSFAStagingReader：入口，batch_transfer_sync_read 判断是否需要 staging
+#   2. _ensure_dsa_pd_mooncake_staging_tensor：窗口大小、2MiB 对齐与注册区间
+#   3. _prepare_dsa_pd_mooncake_bank_plan：把 Host 区间切成 bank 内的 slot，合并连续拷贝
+#   4. _execute_dsa_pd_mooncake_bank_batch：先 reclaim → READ → land
+#   5. _batch_transfer_sync_read_with_optional_staging_unlocked：多 bank 流水线调度
+#
+# 关键概念：
+#   - staging window：固定的 HBM 缓冲，按 chunk（>=2MiB 对齐）切成 16 个 slot；
+#     初始化后容量不可变，只能重启 worker 扩容。
+#   - bank：把窗口再分成 4 个 bank，连续 READ 轮转使用，当前 bank 的 land 可被
+#     后续 READ 掩盖；回到同一 bank 时用 completion_event 做 just-in-time 等待。
+#   - land：host_kv.land(copies, staging, owners) 在 NPU stream 上把 staging 中的
+#     chunk 拷到 Host KV 的目标 byte tensor。
+#   - inflight_owners / needs_stream_drain：保证异步拷贝未完成前 Tensor 不被回收。
+#
+# 注意：
+#   - 只有目标被识别为 offloaded（Host）时才启用 staging；纯 HBM 目标直接 READ。
+#   - staging 槽位被同一 worker 的所有 peer handler 共享，因此需要
+#     _dsa_pd_mooncake_staging_lock 串行化，避免覆盖仍被消费的 slot。
+#   - 返回 0 的契约是“所有窗口都已 land 且可见”，drain 逻辑必须保证这一点。
+# =============================================================================
+
 import threading
 import time
 from collections.abc import Iterable, Iterator
@@ -20,6 +58,9 @@ _STAGING_WINDOW_CHUNKS = 16
 _STAGING_BANK_COUNT = 4
 
 
+# 【阅读提示】一个 staging bank 的执行上下文：独占自己的 NPU stream 与 completion
+# event，只有该 bank 的 executor 能修改这些状态。inflight_owners 持有 staging 与
+# 目标 Tensor，防止异步 land 期间被释放；contexts 在请求结束后保留以复用 stream。
 @dataclass
 class _DSAPDMooncakeStagingBank:
     """Only this bank's executor may mutate its streams and events.
@@ -66,6 +107,9 @@ class _DSAPDMooncakeBankBatchResult:
     land_exposed_secs: float
 
 
+# 【阅读提示】staging 读入口：先看目标是否属于 offloaded（Host）区域，不需要则
+# 直接走普通 Mooncake READ；需要则持有全局 staging 锁，保证 READ + land 期间
+# 没有其它请求覆盖共享 slot。注意锁粒度覆盖整个请求，而不仅是单次 READ。
 class MooncakeSFAStagingReader:
     """Read through a bounded HBM window into the manager's existing Host KV."""
 
@@ -131,6 +175,10 @@ class MooncakeSFAStagingReader:
     def _get_dsa_pd_mooncake_staging_window(self) -> int:
         return _STAGING_WINDOW_CHUNKS
 
+    # 【阅读提示】窗口 = chunk_bytes × 16，chunk 取“最大 block 字节”向上按 2MiB
+    # 对齐；整块分配后再对齐 data_ptr，保证 TransferEngine 注册满足大页要求。
+    # 一旦分配，容量不可变（重启才能扩容），get_register_region 返回的区间会被
+    # worker 放进首次物理注册。
     def _ensure_dsa_pd_mooncake_staging_tensor(self) -> torch.Tensor:
         chunk_bytes = self._get_dsa_pd_mooncake_staging_chunk_bytes()
         staging_window = self._get_dsa_pd_mooncake_staging_window()
@@ -194,6 +242,9 @@ class MooncakeSFAStagingReader:
         self._dsa_pd_mooncake_staging_banks = tuple(banks)
         return self._dsa_pd_mooncake_staging_banks
 
+    # 【阅读提示】把 Host 目标区间切成读计划：尽量把连续的目标区间合并成一个
+    # staging copy，同时把跨 chunk 的源拆成多次 READ（每次不超过 slot 剩余空间）；
+    # 最后检查所有目标区间互不重叠，重叠说明地址计算有误，直接报错。
     def _prepare_dsa_pd_mooncake_bank_plan(
         self,
         staged_transfers: list[tuple[int, int, int]],
@@ -275,6 +326,10 @@ class MooncakeSFAStagingReader:
             previous_end = end
         return tuple(batches)
 
+    # 【阅读提示】单个 bank 的执行顺序：pipeline 模式下先回收上一个 batch（等待
+    # completion_event），再执行 Mooncake READ，最后在 bank.stream 上 land 并记录
+    # event；同步模式下 land 后立即 torch.npu.synchronize。无论成败都保留 owners，
+    # 避免 CUDA/NPU 异步访问已释放内存。
     def _execute_dsa_pd_mooncake_bank_batch(
         self,
         session_id: str,
@@ -466,6 +521,9 @@ class MooncakeSFAStagingReader:
             raise failures[min(failures)]
         return [completed[index] for index in sorted(completed)]
 
+    # 【阅读提示】对外接口，签名与 TransferEngine.batch_transfer_sync_read 对齐，
+    # 便于 worker 无感替换。核心分支：目标全是 HBM → 直接 READ；含 offloaded 目标
+    # → 在 staging 锁内走“READ→land”流程。
     def batch_transfer_sync_read(
         self,
         session_id: str,
@@ -501,6 +559,10 @@ class MooncakeSFAStagingReader:
                 session_id, local_destinations, remote_sources, lengths, request_id, **target_kwargs
             )
 
+    # 【阅读提示】staging 主流程：逐个目标解析 Host tensor/offset，分流成 direct 与
+    # staged 两组；staged 组按 bank 轮转执行 plan → 并行 READ/land → 最后 drain
+    # 所有 bank。pipeline_active 时一个 bank 的 land 与下一个 bank 的 READ 重叠，
+    # 返回前统一 drain，保证“返回 0 即全部可见”。
     def _batch_transfer_sync_read_with_optional_staging_unlocked(
         self,
         session_id: str,
@@ -709,6 +771,9 @@ class MooncakeSFAStagingReader:
             len(banks),
         )
 
+    # 【阅读提示】为上游地址构建器预绑定本地 layer → Tensor 句柄，返回的 target
+    # 只在本地使用，不能序列化进跨节点协议。会校验传入地址与运行时 tensor
+    # data_ptr 一致，防止 layer 顺序/别名错配。
     def get_transfer_targets(
         self, layer_names: list[str], base_addresses: list[list[int]]
     ) -> list[list[DSAPDMooncakeTransferTarget]] | None:

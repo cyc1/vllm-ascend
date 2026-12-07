@@ -14,6 +14,26 @@
 # limitations under the License.
 #
 
+# =============================================================================
+# 【源码阅读导读】AscendStore 后端注册表
+#
+# 文件职责：
+#   维护 backend 名称到实现类的映射，供 AscendStoreConnector 选择。
+#
+# 在整体链路中的位置：
+#   extra_config.backend = mooncake/memcache/yuanrong。
+#
+# 阅读顺序 / 关键类：
+#   1. 注册表；
+#   2. get_backend_class。
+#
+# 关键概念：
+#   - layerwise_data_plane 由 Backend 类声明。
+#
+# 注意：
+#   - 新增后端时同时补注册表与文档。
+# =============================================================================
+
 import importlib
 from collections.abc import Mapping
 from typing import Any

@@ -2,6 +2,46 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Adapt Mooncake transfers to HiSparse Host Source and NPU Indexer groups."""
 
+# =============================================================================
+# 【源码阅读导读】HiSparse PD 适配层：在 V2 Mooncake Pull/Push 上支持主机侧 KV
+#
+# 文件职责：
+#   把 HiSparse（稀疏 KV / DSA）场景的“主 KV 放主机内存、Indexer 放 NPU HBM”的
+#   混合布局，适配到 V2 Mooncake Pull/Push 连接器上。包括：Host Source 的页内 MLA
+#   组件拆分与重排、D 侧 Host/Indexer 目标缓存注册、MemFabric 传输的读写地址生成。
+#
+# 在整体链路中的位置：
+#   属于 D2RH/SFA 扩展，但实现方式与 V1 单体文件不同——它直接继承 V2 包
+#   kv_p2p/mooncake/ 的 MooncakePullConnector、_MemFabricPullWorker、
+#   MooncakePushConnectorWorker 和 _MemFabricTransport，只在 worker/thread 层做
+#   子类扩展。AscendMultiConnector 在 use_hisparse + transfer_backend=memfabric 时
+#   会把 MooncakeConnectorV2 替换为 _HiSparseMooncakePullConnector。
+#
+# 阅读顺序 / 关键类：
+#   1. validate_hisparse_pd_config：先看合法的 P/D 布局约束
+#   2. _HiSparseMooncakePullConnector：入口，创建 _HiSparsePDWorker
+#   3. _HiSparseDestinationCaches：D 侧 Host Source / NPU Indexer 的注册与裁剪
+#   4. _HiSparsePullThread：D 拉取时把 P 的 MLA 组件拼进 Host 页并重排
+#   5. _HiSparsePushWorker / _MemFabricPushWorker：P 侧逐层 Push 的地址生成
+#
+# 关键概念：
+#   - HiSparse Host Source：主 KV 常驻 host（CPU）内存，按 host page 组织；
+#     NPU 上只保留 hisparse_indexer 组，二者都参与 KV 传输。
+#   - MemFabric：这里的传输后端是 MemFabric（URMA），不是 Mooncake TE；
+#     源和目的都需要注册 MR，读写地址是 uint64 数组。
+#   - MLA 组件：一个 Host 页内可能依次是 NoPE latent 与 RoPE，需按
+#     _mla_components 计算每组件在页内的偏移与 token 字节数。
+#   - 共享 Host 池：hisparse_shared_host_pool 时仅 TP rank0 导入共享 host 分配，
+#     其它 rank 复用，避免重复注册。
+#
+# 注意：
+#   - 本文件只做适配，Pull/Push 的主流程仍在 V2 包；读之前建议先看
+#     kv_p2p/mooncake/pull_worker.py 与 push_worker.py。
+#   - 地址计算对“页是否完整”非常敏感：_push_pages / _append_page_writes 会区分
+#     首页、整页、尾页，partial page 与 full page 的拼接方式不同。
+#   - Host 页内组件重排（_reorder_host_pages）会原地改写 host 内存，调试时注意
+#     它发生在 READ 完成之后。
+# =============================================================================
 import ctypes
 import threading
 from collections.abc import Callable, Iterator, Sequence
@@ -58,6 +98,10 @@ def _contiguous_page_ranges(local_ids: Sequence[int], remote_ids: Sequence[int])
     return local[low], remote[low], (stops - starts).astype(np.uint64)
 
 
+# 【阅读提示】HiSparse 的 D 侧拉取线程：把父类 V2 Pull 的地址生成拆成两类——
+# 普通层仍走 Mooncake TE；host_resident 层改走 MemFabric READ，把 P 的 MLA 组件
+# 直接写进 D Host Source 的 token-major 页。若页内组件顺序与 P 不一致，返回一个
+# 延迟回调（_reorder_host_pages）在 READ 完成后做页内重排。
 class _HiSparsePullThread(MooncakePullRecvingThread):
     def _append_spec_transfer_addresses(
         self,
@@ -226,6 +270,10 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         )
 
 
+# 【阅读提示】解析 P 侧 MLA 缓存的组件布局：P 可能把 NoPE latent 与 RoPE 暴露成
+# 1 个扁平 slot 或 2 个独立 slot，本函数统一换算成 (base, stride, token_bytes,
+# row_offset)，并校验组件总大小恰好等于 D Host 页大小。扁平 slot 需要按
+# kv_lora_rank / qk_rope_head_dim 拆出两段。
 def _mla_components(
     tokens: int,
     bases: Sequence[int],
@@ -268,6 +316,11 @@ def _mla_components(
     return row_offset, components
 
 
+# 【阅读提示】D 侧 HiSparse 目标缓存管理：register_kv_caches 只保留参与传输的
+# group（Host Source + NPU Indexer），临时收窄 kv_cache_config 后复用 V2 的普通
+# 注册流程；_prepare_destination_caches 校验 Host Source 必须是 CPU tensor、
+# 记录 Host 池区间，并按 hisparse_block_stride 对 Indexer 缓存做采样；
+# _register_transfer_buffers 把每个 view 归并到所属 Host 池只注册一次 MR。
 class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
     def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
         # URMA is communication-based: both P sources and D Host/Indexer destinations need MRs.
@@ -368,6 +421,10 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
         )
 
 
+# 【阅读提示】把 HiSparse 的接收线程替换为 _HiSparsePullThread，并在启动前调用
+# _set_host_handshake_layout 改写 handshake 元数据：Host 组的 block_size_scales
+# 按 host_blocks 重算，并附加 hisparse_host_layers / hisparse_shared_host，
+# 让 P 侧知道哪些层要写进 Host Source。
 class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
     receiving_thread_cls = _HiSparsePullThread
 
@@ -376,6 +433,10 @@ class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
         return super()._create_recving_thread(ready_event)
 
 
+# 【阅读提示】P 侧 MemFabric Push：在 V2 Push worker 的逐层写基础上，为 Host 层
+# 与 Indexer 层生成不同地址——Host 层按 token-major 行写入（_host_write_addresses），
+# Indexer 层按 K/scale 两个 plane 写入（_indexer_write_addresses）。要求 D 只有
+# 单个 PP/PCP stage 且 DCP=1。
 class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
     """Send restored and newly computed P pages while AscendStore holds the layer slot."""
 
@@ -588,6 +649,9 @@ def _append_page_writes(
         append_page(-1, 0, tail)
 
 
+# 【阅读提示】P 侧 HiSparse Push 的最终形态：先校验配置，再复用
+# _HiSparseDestinationCaches.register_kv_caches 只发布 Host 池 owner 与各 rank 的
+# NPU Indexer，最后改写 handshake 元数据，把 Host 层列表同步给 D。
 class _HiSparsePushWorker(_HiSparseDestinationCaches, _MemFabricPushWorker):
     """Publish only the D Host Source owner and each rank's NPU Indexer."""
 
@@ -597,6 +661,9 @@ class _HiSparsePushWorker(_HiSparseDestinationCaches, _MemFabricPushWorker):
         self._set_host_handshake_layout()
 
 
+# 【阅读提示】配置闸门：D 侧必须恰好有 Host Source + hisparse_indexer 两个可传输
+# group；P 侧必须是普通 Prefill KV（不能带 hisparse_host_num_blocks）。不满足会
+# 直接抛 ValueError，避免运行到一半才出现地址错误。
 def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig) -> None:
     """Validate the ordinary P -> HiSparse D layout before creating the Worker."""
     if transfer.is_kv_consumer:
@@ -609,6 +676,9 @@ def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig) -> Non
         raise ValueError("Mooncake memfabric producer must use ordinary Prefill KV")
 
 
+# 【阅读提示】AscendMultiConnector 的接入点：只在 use_hisparse + MemFabric 时，
+# 把 V2 MooncakePullConnector 的 worker 换成 _HiSparsePDWorker；scheduler 仍复用
+# V2 Pull 的实现，因为 HiSparse 差异主要在数据面（Host/Indexer 地址与注册）。
 class _HiSparseMooncakePullConnector(MooncakePullConnector):
     """Use the HiSparse Worker for MemFabric Pull."""
 

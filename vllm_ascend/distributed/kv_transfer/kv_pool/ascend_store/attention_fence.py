@@ -14,6 +14,28 @@
 # limitations under the License.
 #
 
+# =============================================================================
+# 【源码阅读导读】Attention 加载栅栏
+#
+# 文件职责：
+#   提供 attention load gate：确保 KV load 完成前不进入 attention 计算。
+#
+# 在整体链路中的位置：
+#   AscendStore 的同步/异步加载与 layerwise 路径使用。
+#
+# 阅读顺序 / 关键类：
+#   1. AttentionLoadGate；
+#   2. record_attention_load_kv；
+#   3. attention_transfer_window。
+#
+# 关键概念：
+#   - gate：一次 forward 内的加载窗口；
+#   - record：标记本 step 有 KV load。
+#
+# 注意：
+#   - 栅栏必须覆盖所有 group 的 load，避免部分层提前使用。
+# =============================================================================
+
 from __future__ import annotations
 
 import threading

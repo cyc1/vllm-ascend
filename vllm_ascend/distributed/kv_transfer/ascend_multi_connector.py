@@ -1,3 +1,35 @@
+# =============================================================================
+# 【源码阅读导读】AscendMultiConnector：多连接器编排
+#
+# 文件职责：
+#   覆盖上游 vLLM 的 MultiConnector，负责把多个 KV 连接器按顺序组合，
+#   并补充 Ascend 特有的 HMA 校验、layerwise 槽位释放、HiSparse 生命周期、
+#   统计别名与 DSpark prefix cache 选择。
+#
+# 在整体链路中的位置：
+#   用户配置 kv_connector=MultiConnector
+#     -> 本类 _get_connector_classes_and_configs() 展开子连接器
+#     -> 每个子连接器各自创建 scheduler/worker
+#     -> 本类在关键钩子上做顺序与生命周期编排。
+#
+# 阅读顺序 / 关键类：
+#   1. _get_connector_classes_and_configs：子连接器选择与 V2 分流；
+#   2. __init__：HMA、HiSparse+AscendStore、layerwise 复用校验；
+#   3. get_num_new_matched_tokens：DSpark/抢占请求的优先级；
+#   4. save_kv_layer / wait_for_layer_load：槽位释放的两阶段顺序；
+#   5. request_finished_all_groups / shutdown：收尾与延迟释放。
+#
+# 关键概念：
+#   - slot release provider：能报告共享 KV 槽位可复用的 producer；
+#   - sink：接收 provider 回调、在安全时机发布复用的 sibling；
+#   - HMA：Hybrid Memory Allocator，多 group 的统一 block 管理。
+#
+# 注意：
+#   - 顺序敏感：provider 必须先关闭 gate，sibling 才能发布复用；
+#   - HiSparse 与 AscendStore 共置只支持单节点、全 kv_both；
+#   - 统计按类名聚合，类名别名注册见 kv_transfer/__init__.py。
+# =============================================================================
+
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -33,7 +65,13 @@ if TYPE_CHECKING:
     from vllm_ascend.hisparse.connector import HiSparseConnector
 
 
+# 【阅读提示】AscendMultiConnector 是上游 MultiConnector 的 Ascend 扩展。
+# 阅读时先看 _get_connector_classes_and_configs 如何展开子连接器，
+# 再看 __init__ 中的 HMA/HiSparse/layerwise 校验，最后看槽位释放的两阶段顺序。
 class AscendMultiConnector(MultiConnector, SupportsHMA):
+    # 【阅读提示】把用户的 connectors 列表展开成实际的连接器类与配置。
+    # 注意 MooncakeConnectorV2 会根据 use_hisparse/transfer_backend 选择不同的 Pull 实现；
+    # 显式 MooncakePullConnector 则保持普通 Pull。
     @classmethod
     def _get_connector_classes_and_configs(
         cls, vllm_config: "VllmConfig"
@@ -326,6 +364,10 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
     def finish_mamba_state_copy(self) -> None:
         self._mamba_state = None
 
+    # 【阅读提示】两阶段保存：
+    # Phase 1 先让 slot-release provider（如 Push/Layerwise）关闭 gate；
+    # Phase 2 再让 sibling（如 AscendStore）发布可能触发槽位复用的工作。
+    # 这样避免 sibling 在 provider 还没读完共享 buffer 时覆盖数据。
     def save_kv_layer(
         self,
         layer_name: str,
@@ -374,6 +416,10 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 num_external_tokens if needs_external_tokens else 0,
             )
 
+    # 【阅读提示】组合连接器的命中查询有优先级：
+    # 1) DSpark 只允许唯一的 target/draft provider；
+    # 2) 抢占请求优先走能恢复其部分 block 的 connector；
+    # 3) 其余情况交给上游 MultiConnector 的顺序逻辑。
     def get_num_new_matched_tokens(
         self,
         request: "Request",
@@ -421,6 +467,9 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 offloaded = bool(hook(request, block_ids, num_computed_tokens)) or offloaded
         return offloaded
 
+    # 【阅读提示】多 group 收尾：统计有多少子连接器需要延迟释放；
+    # 只有全部子连接器都支持 HMA 时才走 all_groups 路径，否则退回单 group。
+    # txfer_params 只允许一个子连接器产生，避免 P/D 参数冲突。
     def request_finished_all_groups(
         self,
         request: "Request",

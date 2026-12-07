@@ -1,6 +1,46 @@
 # SPDX-License-Identifier: Apache-2.0
 """SFA cache registration and receive policy, reusing the Mooncake Pull lifecycle."""
 
+# =============================================================================
+# 【源码阅读导读】Mooncake SFA Worker：注册策略 + staging 接收的 V2 Pull 扩展
+#
+# 文件职责：
+#   在 V2 Mooncake Pull worker 基础上实现 SFA/DSA 的 D 侧行为：
+#   ① 只把持久的 Host 主 KV 与 NPU indexer 视图发布到 handshake；
+#   ② 把 Host KV 从物理注册中剔除，只注册 HBM（含 staging 窗口）；
+#   ③ 接收线程按共享 Host 分区与 Copy-SFA 槽位生成地址，并调用 staging reader
+#      完成“READ 到 HBM 窗口 → land 到 Host KV”；
+#   ④ 维护 MooncakeSFAPDState，在 decode 前发布/校验 hot row 预留。
+#
+# 在整体链路中的位置：
+#   属于 D2RH/SFA 扩展，继承 V2 包 kv_p2p/mooncake/pull_worker.py 的
+#   MooncakePullConnectorWorker / MooncakePullRecvingThread；由
+#   mooncake_sfa/connector.py 在 sparse offload 开启时创建。
+#
+# 阅读顺序 / 关键类：
+#   1. MooncakeSFAConnectorWorker.register_kv_caches → _prepare_transfer_caches
+#      → _register_transfer_buffers：理解哪些缓存上线、哪些只留在本地
+#   2. _create_recving_thread：构造 staging reader 并替换接收线程
+#   3. MooncakeSFAPullRecvingThread：_submit_transfer_group / _make_block_group_builder
+#      / _append_sfa_spec_transfer_addresses 是 SFA 地址生成的核心
+#   4. prepare_sparse_kv_offload / prepare_copy_sfa_decode / start_load_kv：
+#      Copy-SFA 槽位在 scheduler 与 worker 间的交接与校验
+#
+# 关键概念：
+#   - Host main KV：由 SparseKVOffloadManager 管理，MRV2 已先注册，连接器不能再注册；
+#     因此 handshake 里保留地址，但 TransferEngine 只注册 HBM。
+#   - staging：HBM 窗口，详见 mooncake_sfa/staging.py；必须包含在首次物理注册中。
+#   - Copy-SFA slot：scheduler 预留、worker 校验的 hot row 槽位，不一致直接报错。
+#   - 共享 Host 分区：partition_shared_block_groups 按 host_kv.rank/size 决定本 rank
+#     负责拷贝哪些 block。
+#
+# 注意：
+#   - 物理注册只允许发生一次，且必须包含 staging 区间；_register_transfer_buffers
+#     会在被别的调用抢先注册时直接失败。
+#   - staging 容量在初始化后固定，_create_recving_thread 会把发布布局的 block_lens
+#     与私有分配计划对齐，布局变大就会报错。
+# =============================================================================
+
 from __future__ import annotations
 
 import math
@@ -43,6 +83,10 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import RegisterRegions, val
 _STAGING_DRAIN_RETRY_INTERVAL_SECONDS = 10
 
 
+# 【阅读提示】接收线程子类：持有 staging reader 与预绑定的 transfer targets。
+# 关键覆盖点是 _submit_transfer_group（每个 task 自带 request 上下文，避免共享
+# 可变状态）和地址生成（SFA 共享 Host 分区 + Copy-SFA 槽位）。完成结果仍由父类
+# 的 Future 跟踪机制汇总；drain 失败会保留资源并周期性重试。
 class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
     def __init__(self, *args, staging_reader: MooncakeSFAStagingReader, **kwargs) -> None:
         if staging_reader is None:
@@ -58,6 +102,9 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
             raise ValueError("Mooncake V2 SFA PD hot/tail reads require a producer without context parallelism")
         return metadata
 
+    # 【阅读提示】提交 SFA 传输桶：与父类相同的记账结构，但把 requests 复制一份
+    # 绑定到每个 task（队列任务可能晚于本 queue item 执行）。真正的地址差异在
+    # _append_sfa_spec_transfer_addresses 中处理。
     def _submit_transfer_group(
         self,
         remote_engine_id: str,
@@ -134,6 +181,9 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
                 )
                 time.sleep(_STAGING_DRAIN_RETRY_INTERVAL_SECONDS)
 
+    # 【阅读提示】按“是否需要 staging / 是否 coalesce”缓存 block 分组：shared_host
+    # 目标交给 partition_shared_block_groups 按 rank 划分并排序；普通目标走
+    # group_concurrent_contiguous 合并连续块。缓存键区分模式，避免不同请求重复计算。
     def _make_block_group_builder(self, block_ids_by_request):
         block_groups_by_mode: dict[Any, dict[str, tuple[list[list[int]], list[list[int]]]]] = {}
         host_kv = getattr(self, "_sfa_host_kv", None)
@@ -196,6 +246,9 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
                 assert local_target is not None
                 transfer_targets.append(local_target)
 
+    # 【阅读提示】SFA 地址生成主入口：Mamba 走专门分支；普通 spec 先按 request 汇总
+    # local/remote block ids（长度必须一致），再按“共享 Host 或普通”选择分组方式，
+    # 逐组合并连续区间并附加 transfer_target，供 staging reader 判断是否 offloaded。
     def _append_sfa_spec_transfer_addresses(
         self,
         spec_index: int,
@@ -597,11 +650,18 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
             raise
 
 
+# 【阅读提示】SFA worker 的生命周期几乎完全复用 V2 Pull：只在三个点插入策略——
+# 注册前投影缓存视图（_prepare_transfer_caches）、注册时剔除 Host 并加入 staging
+# 区间（_register_transfer_buffers）、接收线程换成 SFA 子类并注入 staging reader
+# （_create_recving_thread）。Copy-SFA 的预留状态由 MooncakeSFAPDState 管理。
 class MooncakeSFAConnectorWorker(MooncakePullConnectorWorker):
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]) -> None:
         """Project SFA cache views before entering the shared registration lifecycle."""
         super().register_kv_caches(self._prepare_transfer_caches(kv_caches))
 
+    # 【阅读提示】D 侧（kv_consumer）开启 sparse offload 时，用 MooncakeSFAHostKV
+    # 包装 SparseKVOffloadManager，把 kv_caches 换成只含“持久 Host 主 KV + NPU
+    # indexer”的 transfer_caches；P 侧保持普通 Prefill KV，不做投影。
     def _prepare_transfer_caches(
         self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]
     ) -> dict[str, torch.Tensor | list[torch.Tensor]]:
@@ -642,6 +702,10 @@ class MooncakeSFAConnectorWorker(MooncakePullConnectorWorker):
             )
         return block_lens
 
+    # 【阅读提示】物理注册的关键约束：Manager 管理的 Host KV 不能作为 HBM READ
+    # 目标，所以只注册 device storage；staging reader 的窗口必须加入首次注册，
+    # 且整个注册计划必须互不重叠。若引擎已被别的调用抢先注册（registered_buffers
+    # 非空），这里直接失败，避免发布一个无法工作的 handshake。
     def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
         """Select physical regions to register without changing wire metadata."""
         if self._sfa_host_kv is not None:
@@ -679,6 +743,9 @@ class MooncakeSFAConnectorWorker(MooncakePullConnectorWorker):
         if self._sfa_host_kv is not None:
             self._sfa_buffers_registered = True
 
+    # 【阅读提示】接收线程装配：校验 Host KV / handshake 元数据 / 注册状态，把发布
+    # 布局的 block_lens 同步给 staging reader 并确保窗口已分配，再创建
+    # MooncakeSFAPDState 与 SFA 接收线程。任何一步不满足都在开始接收前报错。
     def _create_recving_thread(self, ready_event: threading.Event) -> MooncakeSFAPullRecvingThread:
         host_kv = self._sfa_host_kv
         if host_kv is None:
@@ -720,6 +787,9 @@ class MooncakeSFAConnectorWorker(MooncakePullConnectorWorker):
             hot_tokens=self.ascend_config.sparse_kv_offload_config.topk_buffer_size,
         )
 
+    # 【阅读提示】真正发起拉取前先发布并校验 Copy-SFA 预留：metadata 中每个请求
+    # 必须是 MooncakeSFAReqMeta，且 copy_sfa_slot 与 state.bindings 完全一致，
+    # 否则说明 scheduler 预留与 worker 视图错位，直接失败而不是传错行。
     def start_load_kv(self, metadata) -> None:
         self.prepare_sparse_kv_offload(metadata)
         state = getattr(self, "_sfa_pd_state", None)

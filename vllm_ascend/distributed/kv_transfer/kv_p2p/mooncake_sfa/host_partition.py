@@ -1,3 +1,23 @@
+# =============================================================================
+# 【源码阅读导读】SFA Host block 分区
+#
+# 文件职责：
+#   把共享 block group 切分为可独立传输的分区。
+#
+# 在整体链路中的位置：
+#   SFA worker 在准备 Host 目标时使用。
+#
+# 阅读顺序 / 关键类：
+#   1. partition_shared_block_groups。
+#
+# 关键概念：
+#   - shared block：多个逻辑层共享同一物理 block；
+#   - partition：按组件/地址切分。
+#
+# 注意：
+#   - 分区必须覆盖完整 block，不能留下空洞。
+# =============================================================================
+
 # SPDX-License-Identifier: Apache-2.0
 """Assign Manager-owned Host destinations to disjoint TP receivers."""
 

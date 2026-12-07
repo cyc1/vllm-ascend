@@ -1,6 +1,31 @@
 # SPDX-License-Identifier: Apache-2.0
 """SFA row admission and lifetime policy on the shared Mooncake scheduler."""
 
+# =============================================================================
+# 【源码阅读导读】SFA 调度器扩展
+#
+# 文件职责：
+#   在 MooncakePullConnectorScheduler 上增加 Copy-SFA 槽位准入、
+#   绑定、延迟释放与 SFA 元数据生成。
+#
+# 在整体链路中的位置：
+#   MooncakeSFACompatibleConnector 在 sparse offload 开启时创建本 scheduler。
+#
+# 阅读顺序 / 关键类：
+#   1. get_num_new_matched_tokens：槽位容量准入；
+#   2. update_state_after_alloc：bind slot；
+#   3. build_connector_meta：生成 MooncakeSFAConnectorMetadata；
+#   4. request_finished/update_connector_output：延迟释放槽位。
+#
+# 关键概念：
+#   - Copy-SFA slot：固定 top-k 行，供 decode 复用；
+#   - 槽位容量独立于 max_num_seqs；
+#   - 异步等待的 receiver 不占 RUNNING。
+#
+# 注意：
+#   - 槽位不足时返回 None 让请求等待，不要强行分配。
+# =============================================================================
+
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 

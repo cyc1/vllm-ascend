@@ -2,6 +2,28 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Pool import admission, registered only when the combined layout is built."""
 
+# =============================================================================
+# 【源码阅读导读】HiSparse + AscendStore 驻留准入
+#
+# 文件职责：
+#   在 AscendStore 共置场景下管理 HiSparse 的 resident 行准入与容量。
+#
+# 在整体链路中的位置：
+#   AscendStoreConnector 的 HiSparse 组合路径使用。
+#
+# 阅读顺序 / 关键类：
+#   1. AscendStoreHiSparseResidentManager；
+#   2. 容量/准入判断；
+#   3. 与 Copy-SFA/池化的交互。
+#
+# 关键概念：
+#   - resident：常驻热区行；
+#   - 准入：避免超过 Host/Device 容量。
+#
+# 注意：
+#   - 准入失败要让请求等待或回退，不能覆盖已驻留行。
+# =============================================================================
+
 from __future__ import annotations
 
 from collections.abc import Sequence

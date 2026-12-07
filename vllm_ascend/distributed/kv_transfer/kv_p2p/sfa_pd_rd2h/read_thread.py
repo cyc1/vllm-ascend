@@ -1,6 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 """D-side memfabric pull read thread for SFA PD RD2H."""
 
+# =============================================================================
+# 【源码阅读导读】SFA Remote D2H 读线程
+#
+# 文件职责：
+#   D 侧读线程：从 P 的层地址 READ 到本地 CPU 池/HBM，并上报完成。
+#
+# 在整体链路中的位置：
+#   SfaRemoteD2HConnector 的 consumer worker 使用。
+#
+# 阅读顺序 / 关键类：
+#   1. 读任务调度；
+#   2. 地址/长度展开；
+#   3. 完成/失败上报。
+#
+# 关键概念：
+#   - 主 KV 落 CPU 池，indexer 落 HBM；
+#   - 读完成要按请求粒度聚合。
+#
+# 注意：
+#   - 失败不能让 block 提前复用。
+# =============================================================================
+
 from __future__ import annotations
 
 import logging

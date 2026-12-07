@@ -6,6 +6,28 @@ Keep runtime imports independent of AscendConfig to avoid re-entering its
 initialization through the KV-transfer package.
 """
 
+# =============================================================================
+# 【源码阅读导读】SFA 配置校验
+#
+# 文件职责：
+#   校验 MooncakeConnectorV2 + sparse_kv_offload_config 的组合约束。
+#
+# 在整体链路中的位置：
+#   MooncakeSFACompatibleConnector._uses_sparse_offload 调用。
+#
+# 阅读顺序 / 关键类：
+#   1. validate_mooncake_sfa_config；
+#   2. 与 use_layerwise/P/D 角色/模型能力的互斥检查。
+#
+# 关键概念：
+#   - SFA 只支持 Pull；
+#   - 不允许 use_layerwise；
+#   - 需要 sparse_kv_offload_config.enabled。
+#
+# 注意：
+#   - 启动期 fail-fast，避免运行到一半才发现配置不兼容。
+# =============================================================================
+
 from __future__ import annotations
 
 from typing import TYPE_CHECKING

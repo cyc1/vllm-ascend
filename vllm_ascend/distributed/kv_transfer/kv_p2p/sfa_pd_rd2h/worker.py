@@ -12,6 +12,48 @@ sending thread that notifies D to read (no RDMA push). A per-layer
 send-completion event gates P's KV buffer reuse.
 """
 
+# =============================================================================
+# 【源码阅读导读】SFA PD RD2H Worker：D 侧 CPU 池拉取 / P 侧 READ_READY 通知
+#
+# 文件职责：
+#   SfaRemoteD2HConnector 的数据面。D（consumer）把 SparseKVOffloadManager 的
+#   TP 共享 CPU 池作为主 MLA KV 目的地，把 indexer KV 收进本 rank 的 HBM；
+#   P（producer）把本地 HBM KV 注册给 MemFabric，只发送“可读”通知，由 D 主动
+#   READ，P 不 push。
+#
+# 在整体链路中的位置：
+#   属于 D2RH/SFA 扩展，是独立 MemFabric 协议栈的 worker 面，不继承
+#   kv_p2p/mooncake/ 的 worker。它与 sfa_pd_rd2h/read_thread.py（D 读取循环）、
+#   send_thread.py（P 通知循环）、protocol.py（消息/状态结构）配套。
+#
+# 阅读顺序 / 关键类：
+#   1. SFAPDRD2HConsumerWorker：__init__ → register_kv_caches
+#      → _register_memfabric_pull；再看 start_load_kv / get_finished
+#   2. sfa_pd_rd2h/read_thread.py：MembPullReadThread 真正执行 READ 与完成上报
+#   3. SFAPDRD2HProducerWorker：__init__ → register_kv_caches →
+#      bind_connector_metadata / on_kv_cache_written / save_kv_layer
+#   4. sfa_pd_rd2h/send_thread.py：MembPullSendingThread 发送 READ_READY_BATCH
+#
+# 关键概念：
+#   - main/indexer 分离：main group 指向 CPU 池（K/V 两块），indexer group 指向
+#     rank-local HBM（indexer 及可选 scale）。
+#   - TP 共享 CPU 池：只有 tp_rank==0 持有 CPU pool tensor，其它 rank 用 GVA/地址
+#     元数据参与；每个 rank 拉取不相交的 main 分片。
+#   - READ_READY_BATCH / READ_DONE / READ_FAILED：P 通知可读，D 读完后回执；
+#     P 的 per-layer completion event 据此放行源 buffer 复用。
+#   - Copy-SFA 延迟释放：copy_sfa_slots_by_req 记录请求占用的 hot row，
+#     必须等 offload_manager.d2h_slot_releasable 后才真正 release 并回报
+#     finished_sending。
+#   - DSpark：可选的 draft/resident context 直传，与 target KV 读取独立，
+#     两者都 join 后请求才算完成。
+#
+# 注意：
+#   - 仅支持 transfer_backend=memfabric；P/D 的 MemFabric role 不同。
+#   - D 侧端口同样是 kv_port + global data_parallel_rank * tp_size + tp_rank。
+#   - get_finished 的顺序很关键：必须先解析 done 信号再清理 request_map，
+#     否则同 step 到达的完成信号会永远卡在 _pending_done。
+# =============================================================================
+
 from __future__ import annotations
 
 import math
@@ -115,6 +157,9 @@ def _validate_tcp_port(port: int, *, description: str) -> None:
         raise ValueError(f"{description} must be in [{MIN_TCP_PORT}, {MAX_TCP_PORT}], got {port}")
 
 
+# 【阅读提示】D 侧 worker：只负责“登记目的地 + 启动读取线程 + 汇总完成”。
+# 主 MLA KV 的目标是 SparseKVOffloadManager 的 CPU 池（TP 共享，rank0 持有张量），
+# indexer 目标是自己 rank 的 HBM。真正的 READ 在 MembPullReadThread 中执行。
 class SFAPDRD2HConsumerWorker:
     def __init__(
         self,
@@ -227,6 +272,10 @@ class SFAPDRD2HConsumerWorker:
     # D side (kv_consumer) — this class is only instantiated for consumers;
     # Producers use :class:`SFAPDRD2HProducerWorker`.
     # ------------------------------------------------------------------
+    # 【阅读提示】D 侧注册前必须确认 backend 是 memfabric，且
+    # SparseKVOffloadManager 已完成 register_kv_caches（否则 offload_layer_names
+    # 不存在）。这里不做普通的 KV 注册，而是调用 _register_memfabric_pull
+    # 建立 CPU 池/HBM/indexer 的地址与分组元数据。
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """Bind MemFabric destinations owned by SparseKVOffloadManager."""
         assert _resolve_kv_transfer_backend(self.vllm_config) == BACKEND_MEMFABRIC, (
@@ -240,6 +289,10 @@ class SFAPDRD2HConsumerWorker:
         self._register_memfabric_pull(kv_caches)
 
     # -- D-side forwards to the composed SFA worker (LRU load path) --
+    # 【阅读提示】start_load_kv 在 D 侧不发起 READ，只把 scheduler 下发的元数据
+    # 转成读取线程需要的状态：external→internal request 映射、main/indexer 目的地、
+    # Copy-SFA 槽位与尾部目标、DSpark descriptor/draft block 表，以及 d2h release
+    # 请求。真正的拉取由读取线程异步执行。
     def start_load_kv(self, metadata: KVConnectorMetadata):
         for req in getattr(metadata, "requests", []):
             req_id = getattr(req, "req_id", None)
@@ -342,6 +395,11 @@ class SFAPDRD2HConsumerWorker:
         )
         return [status for status in gathered if status is not None]
 
+    # 【阅读提示】D 侧完成汇总：先从 MembPullReadThread 取 done/failed，再与
+    # DSpark receiver 的 ready 状态求交（target KV 与 draft KV 都完成才算完成），
+    # 然后在所有 TP rank 间取交集判定 finished_on_all。失败会把 main/indexer
+    # block 标记为 invalid。最后处理 Copy-SFA 的延迟释放：只有 d2h slot 可回收时
+    # 才 release 并回报 finished_sending。注意清理必须在 done 解析之后进行。
     def get_finished(self, finished_req_ids: set[str] | None = None) -> tuple[set[str], set[str]]:
         done_recving: set[str] = set()
         local_failed: set[str] = set()
@@ -506,6 +564,10 @@ class SFAPDRD2HConsumerWorker:
             dspark_draft_blocks_by_req=self._dspark_draft_blocks_by_req,
         )
 
+    # 【阅读提示】建立 D 侧地址元数据：main 层取 CPU 池的 K/V（仅 rank0 有 tensor，
+    # 其它 rank 只用 GVA 地址），indexer 及可选 scale 取本 rank HBM；每个地址项
+    # 记录所属 group（main_group_idx/indexer_group_idx）、block_len 与
+    # block_size_scale。最后构造 ConsumerReadState 并启动 MembPullReadThread。
     def _register_memfabric_pull(
         self,
         kv_caches: dict[str, torch.Tensor],
@@ -648,6 +710,10 @@ class SFAPDRD2HConsumerWorker:
             read_thread.stop()
 
 
+# 【阅读提示】P 侧 worker：注册本地 KV 到 MemFabric，并运行 pull-mode 发送线程。
+# P 从不 write 到 D，只发 READ_READY_BATCH 告诉 D “这些 block/层已可读”；
+# D 读完后回 READ_DONE/READ_FAILED。每层有独立的 storage slot 完成门，
+# 控制 P 的 KV buffer 何时可被下一层复用。
 class SFAPDRD2HProducerWorker:
     """P-side worker for memfabric pull mode.
 
@@ -727,6 +793,9 @@ class SFAPDRD2HProducerWorker:
             return req_meta
         raise RuntimeError("SfaRemoteD2HConnector P side supports memfabric pull only.")
 
+    # 【阅读提示】P 侧在 forward 前准备本 step 的派发状态：重置当前层、构建
+    # ProducerSendState（层元数据、storage slots、PP 信息），并把 D 通知所需的
+    # 端口/会话信息带到发送线程。不能等到 start_load_kv 再做，否则会落后于层钩子。
     def bind_connector_metadata(self, metadata: KVConnectorMetadata) -> None:
         """Prepare P-side dispatch metadata before this step's layer hooks.
 
@@ -840,6 +909,9 @@ class SFAPDRD2HProducerWorker:
             layer_storage_slots[_layer_idx(layer_name)] = tuple(slots)
         return layer_storage_slots
 
+    # 【阅读提示】P 侧注册：把本地 HBM 的 main/indexer 组件整理成 LayerMetadata，
+    # 通过 MemFabric 注册，并推断每层会覆盖哪些物理 storage slot
+    # （_infer_layer_storage_slots），供发送线程的 per-layer 完成门使用。
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         # memfabric pull mode only.
         assert self._backend == BACKEND_MEMFABRIC, "SfaRemoteD2HConnector P side supports memfabric pull only."
@@ -1043,6 +1115,10 @@ class SFAPDRD2HProducerWorker:
                 return True
         return False
 
+    # 【阅读提示】scatter 完成时的提前派发：记录本层 P save event，若该层有
+    # MemFabric 拉取目标就标记 pending，然后立即把 READ_READY 通知入队，使 D 的
+    # READ 与本层之后的 attention 计算重叠。对同一层幂等；save_kv_layer 会跳过
+    # 已在这里派发的层。
     def on_kv_cache_written(self, layer_name: str, connector_metadata: KVConnectorMetadata) -> None:
         """Record scatter completion and dispatch the PD send pre-attention.
 
@@ -1071,6 +1147,9 @@ class SFAPDRD2HProducerWorker:
         self.kv_send_layer_thread.record_p_save_event(layer_idx)
         self._enqueue_layer_send(resolved_layer_name, layer_idx, connector_metadata)
 
+    # 【阅读提示】层结束时的兜底路径：若 attention hook 没有触发过
+    # on_kv_cache_written，就在这里记录 scatter event、选择可等待的
+    # reshape_cache_event，再把发送任务入队。已在提前派发中处理过的层直接跳过。
     def save_kv_layer(
         self,
         layer_name: str,
@@ -1177,6 +1256,9 @@ class SFAPDRD2HProducerWorker:
         if error is not None:
             raise RuntimeError(f"D failed to read {description}: {error}")
 
+    # 【阅读提示】P 侧复用门：等待发送线程把该层对应的物理 storage slot 上的
+    # 所有 READ 完成（READ_DONE），随后才允许下一层覆盖该 slot。这是 pull 模式下
+    # P 不延迟释放 block、却能安全复用 buffer 的关键。
     def wait_for_layer_send(self, layer_idx: int) -> None:
         """Block until D has read layer ``layer_idx``'s KV (buffer-reuse gate).
 

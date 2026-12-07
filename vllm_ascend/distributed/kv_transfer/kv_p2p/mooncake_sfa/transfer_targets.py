@@ -1,4 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
+# =============================================================================
+# 【源码阅读导读】SFA 传输目标注册表
+#
+# 文件职责：
+#   维护 Host/Device 可传输区间，生成 DSAPDMooncakeTransferTarget，
+#   并解析 offloaded tensor 的地址。
+#
+# 在整体链路中的位置：
+#   SFA worker 的 READ/WRITE 地址规划使用。
+#
+# 阅读顺序 / 关键类：
+#   1. MooncakeKVRegistry.register_cpu_buffer/register_offloaded_tensor；
+#   2. create_transfer_targets / prepare_transfer_targets；
+#   3. resolve_offloaded_tensor。
+#
+# 关键概念：
+#   - transfer target：一段可读/可写的 Host 或 Device 内存；
+#   - offloaded tensor：已经被下沉到 Host 的 KV。
+#
+# 注意：
+#   - 注册表必须与 SparseKVOffloadManager 的池生命周期一致。
+# =============================================================================
+
 from __future__ import annotations
 
 import threading

@@ -1,4 +1,43 @@
 # SPDX-License-Identifier: Apache-2.0
+# =============================================================================
+# 【源码阅读导读】MooncakeHybridConnector：面向 hybrid 多 group 的旧版 Pull 连接器
+#
+# 文件职责：
+#   在 MooncakeConnectorV1（Pull）基础上，支持混合注意力/多 KV cache group 的
+#   PD 分离传输：每个 group 可能有不同 block_size、SWA 窗口、Mamba 状态或
+#   DeepSeek-V4 共享页（compress）布局，需要按组分别计算 block 映射与注册区间。
+#
+# 在整体链路中的位置：
+#   旧版 V1 连接器，是 kv_p2p/mooncake_connector.py 的“hybrid 变体”，同样使用
+#   P 发元数据 + D 主动 READ 的 Pull 模型；V2 包 kv_p2p/mooncake/ 的 Pull 路径
+#   已内建 group-aware 处理，正在替代本文件。
+#
+# 阅读顺序 / 关键类：
+#   1. 先读 _uses_hybrid_cache / _reconstruct_shared_pages，理解“多 group”和
+#      “共享物理页”为何会让地址计算与普通 Pull 不同
+#   2. MooncakeConnector（门面）
+#   3. MooncakeConnectorScheduler：get_sw_clipped_blocks、request_finished_all_groups
+#      体现 SWA 尾部裁剪与逐 group 延迟释放
+#   4. MooncakeConnectorWorker：register_kv_caches 按 dense / mamba / compress
+#      三种分支建地址表；start_load_kv 按 PCP/TP/PP 展开拉取
+#   5. KVCacheSendingThread / KVCacheRecvingThread（控制面与 READ 执行）
+#
+# 关键概念：
+#   - use_hybrid：由 _uses_hybrid_cache 判定，要求 group 数 > 1 且存在非
+#     FullAttentionManager 的 group（SWA/Mamba/compress 等）。
+#   - SWA 裁剪：KV manager 会按整条序列分配 block，但 SWA group 只需窗口内 block；
+#     get_sw_clipped_blocks 在 request_finished 前裁掉窗口外部分。
+#   - 共享页：DeepSeek-V4 compress 下多个 layer 的 K/indexer/scale 共享同一物理
+#     slot，_reconstruct_shared_pages 把 descriptor 与运行时 view 还原成完整页，
+#     避免把页内组件当成独立页传输。
+#   - 本连接器要求 dcp_size == 1（初始化时断言），与 V1 支持 DCP 分片不同。
+#
+# 注意：
+#   - 混合场景下 baseline 的“一层一个 base 地址”假设不成立，register_kv_caches
+#     的三个分支要分开看。
+#   - Mamba 分支的 PP 拉取数量由 remote rank 列表推导，不能直接复用 tp_num_need_pulls。
+#   - 该文件同样是兼容存量，新增功能应优先落到 V2 包。
+# =============================================================================
 import contextlib
 import hashlib
 import math
@@ -135,6 +174,11 @@ def _uses_hybrid_cache(vllm_config, groups):
     )
 
 
+# 【阅读提示】DeepSeek-V4 压缩缓存会把多个 layer 的 K/indexer/scale 放进共享物理页，
+# 本函数从 kv_cache_tensors 描述符 + 运行时 tensor view 还原“一个完整页”的基址与
+# 组件偏移。layer_stride==0 表示旧式 shared_by（所有层别名同一张量）；非 0 时按
+# base + offset + index*layer_stride 还原。注册和传输必须以整页为单位，否则页内
+# 组件会被误当成独立页。
 def _reconstruct_shared_pages(
     kv_cache_config: KVCacheConfig,
     kv_caches: dict[str, Any],
@@ -327,6 +371,9 @@ class KVCacheTaskTracker:
         return expired_requests
 
 
+# 【阅读提示】P 侧控制面线程，职责同 V1：响应 GET_META 下发 MooncakeAgentMetadata、
+# 接收 DONE_RECVING 累计到 quorum 后标记 P 请求完成。hybrid 下元数据按“地址项”而非
+# 按层组织（kv_caches_base_addr 是扁平列表，需配合 addr_group_idx 解释）。
 class KVCacheSendingThread(threading.Thread):
     def __init__(
         self,
@@ -489,6 +536,9 @@ class KVCacheSendingThread(threading.Thread):
                 )
 
 
+# 【阅读提示】D 侧接收线程：与 V1 相同的“取元数据 → 拆分片 → batch READ”流程，
+# 但 hybrid 下需要按 group 分别处理不同 block_size/SWA 窗口/Mamba 状态与共享页，
+# 因此 _transfer_kv_cache_all_groups / _transfer_kv_cache 会逐个 group 组装地址。
 class KVCacheRecvingThread(threading.Thread):
     def __init__(
         self,
@@ -1280,6 +1330,9 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         )
 
 
+# 【阅读提示】门面与 V1 基本一致，按 role 创建 scheduler/worker。关键区别在
+# supports_divergent_local_hybrid_hits=True：允许不同 group 的本地命中数不一致，
+# 这与 hybrid 多 group 的语义配套。
 class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
@@ -1393,6 +1446,10 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_scheduler.set_xfer_handshake_metadata_from_workers(metadata)
 
 
+# 【阅读提示】hybrid scheduler 在 V1 基础上增加了 group 维度：初始化时收集每个
+# group 的 block_size、SWA 窗口与 Mamba 标记，得到 num_swa_blocks；P 侧结束时先用
+# _compute_transfer_block_ids 去掉多余 block，再 get_sw_clipped_blocks 裁到窗口内。
+# 该连接器强制 dcp_size==1，因此端口基址计算不含 DCP 项。
 class MooncakeConnectorScheduler:
     """Implementation of Scheduler side methods"""
 
@@ -1549,6 +1606,9 @@ class MooncakeConnectorScheduler:
         if params is not None and params.get("do_remote_decode") and self.need_truncate:
             self._truncate_request_for_prefill(request)
 
+    # 【阅读提示】D 侧命中数：与 V1 相同返回 prompt 中未计算的 token 数并异步拉取；
+    # 区别是 hybrid 的 _state_prefill_token_count 会考虑压缩/状态组截断，保证
+    # 返回的 token 数与 P 侧实际可传的 block 对齐。
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
         """
         For remote prefill, pull all prompt blocks from remote
@@ -1583,6 +1643,9 @@ class MooncakeConnectorScheduler:
         # No remote prefill for this request.
         return 0, False
 
+    # 【阅读提示】D 侧记录待拉取请求。与 V1 的差异：local_block_ids 取自
+    # get_unhashed_block_ids_all_groups()，是“每个 group 一份”的二维结构；
+    # 后续 worker 会按 group 分别展开地址与拉取计划。
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
         params = request.kv_transfer_params
         logger.debug(
@@ -1634,6 +1697,9 @@ class MooncakeConnectorScheduler:
 
         return meta
 
+    # 【阅读提示】P 侧延迟释放的 hybrid 版本：先按原始 prompt 长度裁掉 P 侧截断遗留
+    # 的未写 block，再对每个 SWA group 裁到窗口内，只有仍非空的 group 才阻止释放。
+    # 返回的 kv_transfer_params 中 remote_block_ids 是逐 group 的二维 block ids。
     def request_finished_all_groups(
         self,
         request: "Request",
@@ -1723,6 +1789,9 @@ class MooncakeConnectorScheduler:
             }
 
 
+# 【阅读提示】hybrid worker 的核心差异集中在 register_kv_caches 的三分支与
+# start_load_kv 的 PCP/PP 展开；其余线程管理与 V1 相同。register 之后会把地址表
+# 打包成 MooncakeAgentMetadata（注意 hybrid 的元数据是扁平地址列表 + ssm_sizes）。
 class MooncakeConnectorWorker:
     """Implementation of Worker side methods"""
 
@@ -1855,6 +1924,12 @@ class MooncakeConnectorWorker:
         assert self._decode_pp_size == 1, "decode pp size must be 1"
         self._prefill_pp_layer_partition = prefill_parallel_config.get("pp_layer_partition")
 
+    # 【阅读提示】注册按三种布局分支：
+    #   ① 非 hybrid：逐层一个 base 地址，要求逻辑块内连续；
+    #   ② mamba：按 kv_cache_tensors 去重后注册，stride 直接复用 block_len；
+    #   ③ compress（DeepSeek-V4 共享页）：用 _reconstruct_shared_pages 还原整页，
+    #      一个页项可跨多个 group，需同时记录 addr_group_idx。
+    # 最后统一用 collect_configured_register_regions 注册物理 storage 区间。
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """Register the KV Cache data."""
         self.use_mla = self.vllm_config.model_config.is_deepseek_mla
@@ -2031,6 +2106,9 @@ class MooncakeConnectorWorker:
             )
         return done_sending, done_recving
 
+    # 【阅读提示】D 侧任务展开：hybrid 需要同时处理 PCP 副本选择、TP 拉取数、
+    # PP 分段以及 Mamba/普通两条路径。Mamba 分支的 pulls_per_stage 由远端 rank
+    # 列表长度按 PP 段数推导；普通分支用 tp_num_need_pulls * prefill_pp_size。
     def start_load_kv(self, metadata: MooncakeConnectorMetadata):
         """Start loading KV blocks from remote engine."""
         for req_id, meta in metadata.requests.items():

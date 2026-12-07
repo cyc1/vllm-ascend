@@ -10,6 +10,46 @@ and ``do_remote_decode``; D resolves its destinations by request id.
 P (``kv_producer``): build metadata for layer-wise READ_READY notifications.
 """
 
+# =============================================================================
+# 【源码阅读导读】SFA PD RD2H Scheduler：D 侧目的块跟踪 + P 侧 READ_READY 元数据
+#
+# 文件职责：
+#   为 SfaRemoteD2HConnector 提供 scheduler 侧实现。D（consumer）保留 vLLM 分配的
+#   主 MLA / indexer block ids，把它们作为 MemFabric 拉取目的地；P（producer）
+#   记录本地 block 并逐 step 生成“哪些层已写好、可被 D 读取”的发送元数据。
+#
+# 在整体链路中的位置：
+#   属于 D2RH/SFA 扩展，是 sfa_pd_rd2h 独立协议栈的调度面；不依赖
+#   kv_p2p/mooncake/ 的 Pull/Push scheduler，也不使用 Mooncake handshake。
+#   与 worker 的分工：scheduler 只做准入、目的块/槽位记录与 meta 组装，
+#   真正的 READ/DONE 在 read_thread/send_thread。
+#
+# 阅读顺序 / 关键类：
+#   1. _SendReqInfo：P 侧每个请求的发送进度（block ids / computed / transferred）
+#   2. SFAPDRD2HProducerScheduler：P 侧 meta 生成与 request_finished
+#   3. SFAPDRD2HScheduler：D 侧主类，__init__ 里确定 main/indexer group 与端口
+#   4. get_num_new_matched_tokens / update_state_after_alloc / build_connector_meta：
+#      D 侧从准入到目的地登记再到 worker 下发
+#   5. request_finished_all_groups / update_connector_output：Copy-SFA 槽位的延迟释放
+#
+# 关键概念：
+#   - main_group_idx / indexer_group_idx：infer_sfa_component_group_ids 推断出的
+#     主 MLA（CPU 池）与 indexer（HBM）两个 KV 组。
+#   - _request_trackers：req_id → (main_block_ids, indexer_block_ids)，只保存 id，
+#     block 本身仍由 vLLM 管理。
+#   - Copy-SFA bindings：req_id → (pool_slot, tail_tokens, tail_block_index,
+#     kv_tokens, dense)，在传输前预留 hot row，传输后延迟释放。
+#   - metaserver rendezvous：D 把联系方式与 do_remote_decode POST 给 proxy，
+#     实际目的块由 D 按 req_id 自行解析。
+#
+# 注意：
+#   - 端口必须用全局 data_parallel_rank 计算，不能用 local rank，否则单机多 DP 冲突。
+#   - D 的 get_num_new_matched_tokens 可能返回 None（Copy-SFA 槽位或 DSpark
+#     resident context 满载），表示“延迟该请求”，不是 0 命中。
+#   - Copy-SFA/DSpark 的完成是异步的：request_finished 可能返回 True 延迟释放，
+#     真正释放发生在 update_connector_output 收到 finished_sending/finished_recving。
+# =============================================================================
+
 from __future__ import annotations
 
 import threading
@@ -55,6 +95,8 @@ METASERVER_MAX_RETRIES = 3
 METASERVER_RETRY_DELAY_SECONDS = 1.0
 
 
+# 【阅读提示】P 侧每个请求的发送进度：记录逐 group 的本地 block ids、已计算 token
+# 数与已传输 token 数。build_connector_meta 用它推断本 step 需要通知 D 读取的范围。
 class _SendReqInfo:
     def __init__(
         self,
@@ -79,6 +121,9 @@ class _SendReqInfo:
         self.local_transferred_tokens = transferred_tokens
 
 
+# 【阅读提示】P（producer）scheduler：本身不传数据，只把本地 block 与本 step 的
+# 计算进度整理成 meta，交给 producer worker 的发送线程去发 READ_READY。D 通过
+# metaserver 的 do_remote_decode 消息主动找上门，P 不需要预先知道 D 的 block。
 class SFAPDRD2HProducerScheduler:
     """P-side scheduler for SFA PD (pull mode).
 
@@ -236,7 +281,15 @@ class SFAPDRD2HProducerScheduler:
         return False, None
 
 
+# 【阅读提示】D（consumer）scheduler：SFA 链路里最复杂的调度类。它要同时管理
+# 普通拉取的请求跟踪、Copy-SFA hot row 预留、DSpark resident context 准入，以及
+# 延迟释放。建议按“准入 → 分配后登记 → meta 下发 → 完成/释放”四段阅读，
+# 不要一开始就陷入 DSpark/槽位分支。
 class SFAPDRD2HScheduler:
+    # 【阅读提示】初始化时固定三件事：① 用 infer_sfa_component_group_ids 找出
+    # main/indexer group；② 用“全局 DP rank × TP size”推导控制面端口；③ 建立
+    # _request_trackers / Copy-SFA bindings / DSpark 状态 / metaserver 线程池。
+    # 这里的端口公式与 worker 侧必须严格一致。
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -329,6 +382,10 @@ class SFAPDRD2HScheduler:
     # ------------------------------------------------------------------
     # D side (kv_consumer)
     # ------------------------------------------------------------------
+    # 【阅读提示】D 侧准入：正常情况下返回完整 prompt 的未计算 token 数并声明异步。
+    # 两个特殊分支返回 None（延迟请求而非 0 命中）：DSpark resident context 达到
+    # max_num_seqs，或 Copy-SFA 槽位暂无可绑定 row。这样请求会等待而不触发
+    # 本地重算或新的 rendezvous。
     def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int | None, bool]:
         # Pull the entire prompt KV from the remote P node into D's CPU pool
         # (main MLA) / HBM (indexer). Async relative to engine execution.
@@ -372,6 +429,10 @@ class SFAPDRD2HScheduler:
             )
         )
 
+    # 【阅读提示】分配后登记本请求的目的地：从 vLLM 分配结果中取出 main/indexer
+    # 两组 block ids 存入 _request_trackers；DSpark 开启时还要生成 context
+    # descriptor 与 resident draft block 表；Copy-SFA 开启时申请/绑定 hot row。
+    # 这里只记录 id，不触碰数据。
     def update_state_after_alloc(
         self,
         request: Request,
@@ -480,6 +541,10 @@ class SFAPDRD2HScheduler:
             metaserver,
         )
 
+    # 【阅读提示】把 D 侧跟踪到的目的地与 Copy-SFA/DSpark 附加信息打包成
+    # SfaPDConsumerMetadata：每个 request 携带 main_block_ids、indexer_block_ids
+    # 以及可选的 pool_slot/tail 信息；同时把待释放的 d2h 槽位作为 release 列表
+    # 下发，worker 据此在传输完成后归还。
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> KVConnectorMetadata:
         meta = SfaPDConsumerMetadata()
         context_requests = getattr(self, "_dspark_context_requests", {})
@@ -522,6 +587,9 @@ class SFAPDRD2HScheduler:
     def request_finished(self, request: Request, block_ids: list[int]) -> tuple[bool, dict[str, Any] | None]:
         return self.request_finished_all_groups(request, (block_ids,))
 
+    # 【阅读提示】D 侧完成策略：DSpark 未读完时推迟；开启 offload 且绑定了
+    # Copy-SFA row 时返回 True 延迟释放，等 worker 的 finished_sending/recving
+    # 到达后在 update_connector_output 里真正清理；其余情况立即释放。
     def request_finished_all_groups(
         self,
         request: Request,
@@ -631,6 +699,8 @@ class SFAPDRD2HScheduler:
             return None
         return CopySfaTopkSlotAllocator(copy_sfa_pool_capacity(max_num_seqs))
 
+    # 【阅读提示】metaserver rendezvous 的发送端：把 D 的联系方式与
+    # do_remote_decode 消息 POST 给 proxy，带有限次重试；异步提交，避免阻塞调度。
     def _access_metaserver(self, url: str, message: dict[str, Any]):
         with httpx.Client(
             limits=httpx.Limits(max_connections=100000),

@@ -1,6 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 """DSpark P-to-D draft-KV readiness and cache-group helpers."""
 
+# =============================================================================
+# 【源码阅读导读】DSpark 上下文传输
+#
+# 文件职责：
+#   定义 DSpark context descriptor/receiver，把 draft context 从 P 传给 D。
+#
+# 在整体链路中的位置：
+#   SfaRemoteD2HConnector 的 DSpark 分支使用。
+#
+# 阅读顺序 / 关键类：
+#   1. DSparkContextDescriptor；
+#   2. DSparkContextReceiver；
+#   3. 与 resident MLA group 的映射。
+#
+# 关键概念：
+#   - resident draft context：D 侧常驻的 draft KV；
+#   - context group：对应的 KV group。
+#
+# 注意：
+#   - 需要限制并发 receiver 数量，避免超过 max_num_seqs。
+# =============================================================================
+
 from __future__ import annotations
 
 import threading

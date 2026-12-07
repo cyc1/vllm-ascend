@@ -9,6 +9,47 @@ CPU pool and sparse resident-cache load path are owned by
 :class:`SparseKVOffloadManager`.
 """
 
+# =============================================================================
+# 【源码阅读导读】SfaRemoteD2HConnector：独立 MemFabric 协议的 SFA Decode-offload
+#
+# 文件职责：
+#   面向“Decode 侧 KV offload”的 PD 分离连接器门面。Decode(D) 把远端 Prefill(P)
+#   的主 MLA KV 直接拉进 SparseKVOffloadManager 管理的 CPU pinned 池，indexer KV
+#   落在本 rank 的 HBM；P 只暴露源 KV 并发送 READ_READY，不主动 push。
+#
+# 在整体链路中的位置：
+#   属于 D2RH/SFA 扩展，但与 mooncake_sfa/*（复用 V2 Pull 生命周期）不同，本链路
+#   使用独立协议栈：sfa_pd_rd2h/protocol.py 定义元数据与消息，read_thread.py /
+#   send_thread.py 实现 MemFabric READ/DONE，不经过 Mooncake TransferEngine，
+#   也不继承 kv_p2p/mooncake/ 的 connector。
+#
+# 阅读顺序 / 关键类：
+#   1. 本文件 SfaRemoteD2HConnector：按 role × kv_role 分成四种组合
+#   2. sfa_pd_rd2h/scheduler.py：D 侧 SFA 组件分组与 Copy-SFA 槽位/CPU block 跟踪；
+#      P 侧 producer scheduler 生成逐 step 发送元数据
+#   3. sfa_pd_rd2h/worker.py：D consumer 注册 CPU 池/HBM 并驱动 MemFabric 拉取；
+#      P producer 注册源 KV 并发送 READ_READY
+#   4. sfa_pd_rd2h/read_thread.py / send_thread.py：真正的 READ/DONE 协议循环
+#
+# 关键概念：
+#   - 非对称布局：P 是普通分页 KV；D 才拥有 SparseKVOffloadManager CPU 池，
+#     因此 P 必须关闭 sparse_kv_offload_config，D 必须开启（构造时断言）。
+#   - main/indexer 分组：infer_sfa_component_group_ids 把 KV group 分成主 MLA 与
+#     indexer 两类，分别对应 CPU 池与 HBM 的目标。
+#   - READ_READY / READ_DONE：P 逐层通知“该层可读”，D 发起 READ 并回报完成；
+#     P 用 per-layer send-done event 控制源 buffer 复用。
+#   - Copy-SFA：D 侧把 top-k 行复制到固定 slot，slot 在 PD 传输前预留并随 metadata
+#     下发给 worker。
+#   - DSpark：可选的 draft/resident context 传输，走额外 descriptor 通道。
+#
+# 注意：
+#   - 该连接器只支持 transfer_backend=memfabric，其它后端会在 worker 构造时报错。
+#   - D 侧 start_load_kv 只登记目的地与 Copy-SFA 槽位，真正 READ 在 read_thread；
+#     P 侧准备在 bind_connector_metadata 提前完成，不能依赖 start_load_kv 时机。
+#   - 控制面端口 = kv_port + global data_parallel_rank * tp_size，必须用全局 DP
+#     rank，否则单机多 DP 会端口冲突。
+# =============================================================================
+
 from typing import TYPE_CHECKING, Any
 
 import regex as re
@@ -45,6 +86,9 @@ if TYPE_CHECKING:
 _LAYER_IDX_RE = re.compile(r"layers\.(\d+)")
 
 
+# 【阅读提示】门面本身不存状态，职责是按 role（SCHEDULER/WORKER）与 kv_role
+# （producer/consumer）选择四种实现组合，并把 DSpark/Copy-SFA 等扩展接口透传给
+# 对应 worker/scheduler。阅读时先在这里定位当前部署走哪条分支。
 class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
     """Decode-offload Remote D2H connector branching on role and KV role.
 
@@ -57,6 +101,9 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
 
     supports_layerwise_buffer_reuse = True
 
+    # 【阅读提示】构造时先做非对称校验：P 必须关闭 sparse offload，D 必须开启。
+    # 随后按 role 创建对应 scheduler/worker；P 侧 requires_full_blocks 为 True，
+    # 因为 P 要在 update_after_alloc 阶段就拿到完整 block 以生成 READ_READY。
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -159,6 +206,9 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
     # ------------------------------------------------------------------
     # Worker side
     # ------------------------------------------------------------------
+    # 【阅读提示】P 侧必须在 bind 阶段就准备好本 step 的发送状态（目的 rank 映射、
+    # reset 后的 dispatch 状态），因为新版 runner 可能在本层 forward 之后才调用
+    # start_load_kv；那时再 reset 会破坏 MTP 状态。D 侧不需要这个提前动作。
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         super().bind_connector_metadata(connector_metadata)
         if self.is_producer:
@@ -222,6 +272,10 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
         if not self.is_producer:
             self.connector_worker.start_load_kv(self._get_connector_metadata())
 
+    # 【阅读提示】P 侧的逐层门禁：本层写 HBM 之前，必须等 D 完成上一轮对这些
+    # 物理 main/indexer slot 的所有 READ，否则会覆盖尚未被读走的数据。事件在
+    # READ_READY_BATCH 发送时清除、READ_DONE 到达时置位，初始为 set 所以首层不阻塞。
+    # D 侧此回调是 no-op（它通过 SparseKVOffloadManager 直接加载）。
     def wait_for_layer_load(self, layer_name: str) -> None:
         """Per-layer gate called before each layer's attention computation.
 
@@ -241,6 +295,9 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
         layer_idx = int(match.group(1))
         self.wait_for_layer_send(layer_idx)
 
+    # 【阅读提示】逐层保存入口：SFA attention 在 profiling / graph capture 时也会
+    # 调用，但那时没有绑定的 connector metadata，直接返回，避免触发断言；正常
+    # step 则把本层 KV 交给 worker 的发送线程处理。
     def save_kv_layer(
         self,
         layer_name: str,
@@ -256,6 +313,9 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
             return
         self.connector_worker.save_kv_layer(layer_name, kv_layer, attn_metadata, self._get_connector_metadata())
 
+    # 【阅读提示】P 侧在 scatter 完成时提前派发 PD 拉取通知（READ_READY），让 D 的
+    # READ 与本层后续计算重叠；D 侧不走这里，因为它的加载由 SparseKVOffloadManager
+    # 管理。若当前没有 metadata（profiling），直接跳过。
     def on_kv_cache_written(self, layer_name: str = "") -> None:
         # Producer-only early dispatch of the PD pull notification at scatter
         # time. Consumer pulls through SparseKVOffloadManager; skip there.
@@ -281,6 +341,8 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
         return dict(getattr(worker, "copy_sfa_slots_by_req", {}))
 
     # Phase 3: real per-req CPU-block count for the solution-1 threshold.
+    # 【阅读提示】给上层（scheduler/runner）查询每个请求实际占用的 CPU block 数，
+    # 用于 solution-1 的阈值判断；worker 未就绪或非 consumer 时返回 None。
     def get_num_cpu_blocks(self, req_ids: list[str]) -> dict[str, int] | None:
         if self.connector_worker is None:
             return None

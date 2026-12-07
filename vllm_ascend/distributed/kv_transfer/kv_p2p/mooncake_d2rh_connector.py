@@ -1,4 +1,42 @@
 # SPDX-License-Identifier: Apache-2.0
+# =============================================================================
+# 【源码阅读导读】MooncakeD2RHConnectorV1：两跳式（HBM→DRAM→HBM）P2P 连接器
+#
+# 文件职责：
+#   在 MooncakeConnectorV1 的基础上增加 D 侧主机（DRAM）中转：P 的 KV 先 READ 到
+#   D 的 pinned host staging（第一跳），再从 host 拷到 D 的 HBM（第二跳）。
+#   P 只要第一跳完成即可释放 block，D 可以用主机缓存按 block hash 命中，避免
+#   重复跨节点搬运。
+#
+# 在整体链路中的位置：
+#   旧版 V1 系列的扩展，直接继承 mooncake_connector.py 的
+#   MooncakeConnector / Scheduler / Worker / KVCacheRecvingThread，并复用其
+#   ReqMeta、MooncakeAgentMetadata 与 ZMQ 协议。与 V2 包 kv_p2p/mooncake/ 无继承
+#   关系，也不属于 V2 的 Pull/Push 路径。
+#
+# 阅读顺序 / 关键类：
+#   1. 先看 MooncakeD2RHConnectorV1（门面/别名）与 MooncakeConnectorWorker
+#      的 register_kv_caches：理解何时创建 host staging 和两跳线程
+#   2. D2RHCPUCacheManager：host 侧块分配、LRU 驱逐、pending/valid 状态
+#   3. D2RHThread：第一跳 P HBM → D DRAM，负责 START_PULL 与本地 block map
+#   4. KVCacheRecvingThread（本文件的子类）：第二跳 D DRAM → D HBM
+#   5. MooncakeConnectorScheduler：D 侧发送 START_PULL、等待 READY_SCHEDULER 的准入
+#
+# 关键概念：
+#   - 两跳：① READ(P HBM → D host staging)；② H2D(host staging → D HBM)。
+#     第一跳完成即可通知 P 释放，第二跳在 D 本地完成。
+#   - host cache：按 block hash 索引的 host staging 块，同一前缀再次命中时直接复用；
+#     pending 状态的块不会暴露为命中，防止并发请求读到半成品。
+#   - HugePage：host staging 以 2MiB 对齐分配/注册（HUGEPAGE_SIZE_2M），
+#     否则 UBMem 无法使用大页。
+#   - START_PULL / READY_SCHEDULER / STAGING_FULL：D scheduler 与 D worker 之间的
+#     额外控制消息，用于在 host staging 不可用时拒绝/阻塞请求。
+#
+# 注意：
+#   - 本连接器依赖“P 第一跳完成即可释放”的语义，延迟释放点在 scheduler 的
+#     request_finished 与 D 侧 READY 状态配合，排查卡住时优先看这里。
+#   - D2RHCPUCacheManager 的 pin/evict 逻辑较绕，读 alloc/commit/free 三件套即可。
+# =============================================================================
 import contextlib
 import copy
 import hashlib
@@ -509,6 +547,11 @@ def _get_group_pull_field(group_pull: GroupPull | dict[str, Any], field: str) ->
     return getattr(group_pull, field)
 
 
+# 【阅读提示】host staging 块管理器：free_queue 提供新块，evictable_blocks 按 LRU
+# 提供可驱逐的缓存块，cache_by_key 记录“已完整填充”的 host 块，pending_by_key 记录
+# 正在填充的块（绝不作为命中返回）。pin_count 支持同一块被多个请求共享。
+# 读时重点看 alloc_block_map / alloc_sharded_block_map → commit_block_map →
+# free_block_map 的生命周期，以及 _take_block_locked 的驱逐顺序。
 class D2RHCPUCacheManager:
     def __init__(self, num_blocks: int):
         self.num_blocks = num_blocks
@@ -725,6 +768,10 @@ class D2RHCPUCacheManager:
             )
 
 
+# 【阅读提示】D2RHThread 执行第一跳：从请求队列取出 D scheduler 下发的 START_PULL，
+# 向 P 请求 handshake metadata，然后 READ P HBM → 本地 host staging（不是 HBM），
+# 完成后通过 send_pull_done 通知 scheduler/对端。它同时监听自身 ZMQ 端口接收
+# START_PULL/查询；transfer_workers>1 时用线程池并发处理不同请求。
 class D2RHThread(threading.Thread):
     def __init__(
         self,
@@ -1321,6 +1368,11 @@ class D2RHThread(threading.Thread):
             self.remote_sockets[remote_path].append(sock)
 
 
+# 【阅读提示】本类继承 V1 的 KVCacheRecvingThread，执行第二跳：把 host staging 中
+# 已就绪的块拷到 D HBM。它把 CPU staging 注册成虚拟远端（CPU_STAGING_ENGINE_ID /
+# CPU_STAGING_HANDSHAKE_PORT），复用同一套 READ 元数据计算，因此
+# _transfer_kv_cache_all_groups 先重映射 block map，再走
+# _transfer_staged_kv_cache_all_groups。
 class KVCacheRecvingThread(BaseKVCacheRecvingThread):
     def __init__(
         self,
@@ -1737,6 +1789,11 @@ class KVCacheRecvingThread(BaseKVCacheRecvingThread):
         return completed
 
 
+# 【阅读提示】D2RH scheduler 在 V1 基础上增加 START_PULL/READY_SCHEDULER 协调：
+# D 侧先向各 decode_tp_rank 的 D2RHThread 发送 START_PULL，只有 host staging 就绪
+# （READY_SCHEDULER）后才允许返回命中 token；STAGING_FULL 时放弃本次拉取。
+# 它还负责按 block hash 去重、计算 D 侧 prefix 指纹，以及 host cache 的 hash 来源
+# （prefill/decode 可配置）。
 class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
     def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: KVCacheConfig):
         # DeepSeek-V4 exposes a logical scheduler block size that differs from
@@ -2160,6 +2217,11 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
             self.remote_poller.unregister(sock)
         sock.close(linger=0)
 
+    # 【阅读提示】D 侧准入关键路径：首次看到请求时向每个 decode TP rank 发送
+    # START_PULL，D2RHThread 会先检查 host cache 命中/分配 staging；收到
+    # STAGING_FULL 表示主机缓存不足，直接放弃本次远程拉取。只有 host staging 就绪
+    # 后（listeningthread.ready_request）才返回可拉取 token 数，保证 vLLM 不会在
+    # staging 未准备好时就把请求投入 decode。
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
         params = request.kv_transfer_params
         if params is not None and params.get("do_remote_prefill"):
@@ -2226,6 +2288,10 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
         super().update_state_after_alloc(request, blocks, num_external_tokens)
 
 
+# 【阅读提示】D2RH worker 在 V1 worker 基础上：① 为 D 侧额外创建 2MiB 对齐的
+# pinned host staging，并注册到 TransferEngine；② 创建 D2RHThread（第一跳）和
+# 子类 KVCacheRecvingThread（第二跳）；③ 维护 remote_local_block_map，把远端
+# (group, block, tp_offset) 映射到本地 host staging block。
 class MooncakeConnectorWorker(BaseMooncakeConnectorWorker):
     def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: KVCacheConfig):
         super().__init__(vllm_config, engine_id, kv_cache_config)
@@ -2233,6 +2299,10 @@ class MooncakeConnectorWorker(BaseMooncakeConnectorWorker):
         self.remote_local_block_map: dict[str, dict[tuple[int, ...], int]] = {}
         self.d2rh_thread: D2RHThread | None = None
 
+    # 【阅读提示】在 V1 注册 HBM 的基础上，D 侧（kv_consumer）还会：创建
+    # D2RHCPUCacheManager、分配 host staging tensor、把 CPU base/len/stride 记录到
+    # 独立数组，并把 host arena 追加进注册区间。layer_cache_indices 用来在两端按
+    # 稳定命名对齐 KV 组件（K/V/indexer/scale）。
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """Register the KV Cache data."""
         self.use_mla = self.vllm_config.model_config.is_deepseek_mla
@@ -2391,6 +2461,9 @@ class MooncakeConnectorWorker(BaseMooncakeConnectorWorker):
             logical_total_bytes=logical_total_bytes,
         )
 
+    # 【阅读提示】创建 host staging 的 pinned arena：按 2MiB 对齐（UBMem 大页要求），
+    # 在 TP/CP 都为 1 时保留同 storage 视图的别名关系，否则每个 tensor 独立分片。
+    # 返回的 cpu_caches 是 arena 上的 view，后续注册的是 arena 基址而非各个 view。
     def _make_cpu_staging_caches(self, kv_caches: dict[str, torch.Tensor]) -> dict[str, list[torch.Tensor]]:
         """Create pinned staging, preserving aliases within each named cache.
 
@@ -2514,6 +2587,10 @@ class MooncakeConnectorWorker(BaseMooncakeConnectorWorker):
         )
         return register_regions
 
+    # 【阅读提示】两跳线程的装配点：先启动 D2RHThread（第一跳，P HBM→host），
+    # 再构造子类 KVCacheRecvingThread（第二跳，host→D HBM），并把 CPU staging 的
+    # 地址/长度/stride 与 cpu_te_rpc_port 一并注入。排查两跳问题时从这里追踪两条
+    # 线程各自消费的 block map 与端口。
     def _create_recv_thread(self, ready_event: threading.Event) -> KVCacheRecvingThread:
         self.d2rh_thread = D2RHThread(
             cpu_kv_caches_base_addr=self.cpu_kv_caches_base_addr,
@@ -2558,6 +2635,9 @@ class MooncakeConnectorWorker(BaseMooncakeConnectorWorker):
         )
 
 
+# 【阅读提示】对外门面：复用 V1 的接口但把 scheduler/worker 换成 D2RH 子类。
+# 文件末尾的 MooncakeD2RHConnector / MooncakeConnector 两个别名是为插件加载与
+# MultiConnector 统计保留的兼容名，不要误以为还有别的实现类。
 class MooncakeD2RHConnectorV1(BaseMooncakeConnector):
     """V1 connector interface with D Host staging scheduler/worker extensions."""
 

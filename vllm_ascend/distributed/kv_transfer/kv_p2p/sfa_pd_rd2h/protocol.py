@@ -1,6 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 """Wire protocol helpers for SFA PD RD2H."""
 
+# =============================================================================
+# 【源码阅读导读】SFA Remote D2H 线协议
+#
+# 文件职责：
+#   定义 P/D 之间的 READ_READY、DONE、错误等消息格式。
+#
+# 在整体链路中的位置：
+#   SFA Remote D2H 的 scheduler/read_thread/send_thread 使用。
+#
+# 阅读顺序 / 关键类：
+#   1. 消息类型；
+#   2. 编解码；
+#   3. 版本/校验字段。
+#
+# 关键概念：
+#   - READ_READY：P 某层已可读；
+#   - DONE：传输完成/失败；
+#   - 地址/长度/rank 描述。
+#
+# 注意：
+#   - 线协议改动必须 P/D 同步升级。
+# =============================================================================
+
 from __future__ import annotations
 
 from dataclasses import dataclass

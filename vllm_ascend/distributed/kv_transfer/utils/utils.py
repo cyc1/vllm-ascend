@@ -1,3 +1,43 @@
+# =============================================================================
+# 【源码阅读导读】KV 传输通用工具集（QoS / 注册区域 / 描述符 / 拓扑映射）
+#
+# 文件职责：
+#   为所有 KV 传输连接器与传输引擎提供与后端无关的辅助函数，可粗分为四类：
+#     1. 运行时配置：inject_qos 把 qos_priority 注入 ASCEND_GLOBAL_RESOURCE_CONFIG，
+#        get_transfer_timeout_value 由 HCCL 超时参数推导传输超时；
+#     2. P/D 拓扑推导：get_cp_group / get_head_group_mapping /
+#        get_local_remote_block_port_mappings / get_transfer_mappings，
+#        用于 layerwise 场景计算“哪个 P rank 的哪个块发给哪个 D rank:port”；
+#     3. 内存注册：collect_storage_merged_register_regions 按 storage 分组并合并相邻区间，
+#        validate_register_region_count 校验是否超过 HCCL 单进程注册段上限；
+#     4. 批量描述符：as_uint64_transfer_array / concat_uint64_chunks /
+#        validate_uint64_transfer_columns，保证批量读写接口拿到连续一维 uint64 数组。
+#
+# 在整体链路中的位置：
+#   Mooncake / MemFabric 的连接器在“建引擎 -> 注册 KV 地址 -> 批量读写”每一步都会
+#   调用这里的函数；utils 本身不持有任何状态，也不感知具体后端。
+#
+# 阅读顺序 / 关键类：
+#   1. inject_qos                       —— 引擎初始化前的 QoS 注入
+#   2. get_local_remote_block_port_mappings / get_transfer_mappings —— layerwise 扇出映射
+#   3. collect_storage_merged_register_regions —— 合并注册段（关键性能/上限点）
+#   4. validate_register_region_count   —— 超过 256 段直接报错
+#   5. as_uint64_transfer_array / validate_uint64_transfer_columns —— 描述符规范
+#
+# 关键概念：
+#   - MAX_HCCL_REGISTER_REGIONS=256：HCCL 单进程可注册段上限；
+#   - REGISTER_MERGE_GAP_BYTES=4096：间隔小于该值的区间合并，减少注册段数；
+#   - storage key：untyped_storage 的 data_ptr，仅用于把同存储的视图归组，
+#     不能直接拿来当注册地址（可能未对齐/未含 storage_offset）；
+#   - pd_tp_ratio：P 与 D 的 TP 规模比，>1 时需要用 all_to_all 重排 K/V 头；
+#   - QoS 0..7，超过 4 会告警（需确认后端与交换机支持）。
+#
+# 注意：
+#   - 注册区间必须按“视图实际触及的字节跨度”计算，K/V strided 视图可能超出逻辑载荷；
+#   - 传输列必须连续、一维、native uint64、长度一致，否则底层 C 接口会越界或截断；
+#   - 拓扑映射函数有大量 assert，属于“配置自检”，不是运行时容错。
+# =============================================================================
+
 import json
 import math
 import os
@@ -35,6 +75,9 @@ def truncate_block_hashes_fallback(request: "Request", hash_block_size: int, num
 
 def inject_qos(extra_config: dict[str, Any]) -> None:
     """Merge P/D QoS before engine initialization, preserving all other fields."""
+    # 【阅读提示】把 kv_connector_extra_config.qos_priority 翻译成
+    # ASCEND_GLOBAL_RESOURCE_CONFIG.comm_resource_config.qos：必须已有环境变量时做“读-改-写”，
+    # 保留用户配置的其他字段；qos>4 只告警不拦截，交由部署方确认链路能力。
     if "qos_priority" not in extra_config:
         return
     qos = extra_config["qos_priority"]
@@ -422,6 +465,11 @@ def collect_storage_merged_register_regions(
     Metadata should still use each logical tensor's own data_ptr().
     register_buffer should use the merged memory ranges returned here.
     """
+    # 【阅读提示】两阶段处理：
+    # 1) 用 tensor_storage_key 把视图按底层存储归组，同时按“视图首地址 + strided 跨度”
+    #    计算每个视图真实触及的 [start, end) 字节区间；
+    # 2) 每组内部按 start 排序，凡是间隔 <= REGISTER_MERGE_GAP_BYTES 的区间合并，
+    #    得到更少的注册段，避免触碰 HCCL 256 段上限。
     ranges_by_storage: OrderedDict[int, list[RegisterRange]] = OrderedDict()
     logical_tensor_count = 0
     logical_total_bytes = 0

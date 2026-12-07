@@ -1,6 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 """Direct transfer of P-computed DSpark MLA KV into D's resident pages."""
 
+# =============================================================================
+# 【源码阅读导读】DSpark KV 元数据
+#
+# 文件职责：
+#   定义 DSpark draft KV 的 block/层元数据与线格式。
+#
+# 在整体链路中的位置：
+#   dspark_context 与 SFA worker 使用。
+#
+# 阅读顺序 / 关键类：
+#   1. draft block 描述；
+#   2. 层映射；
+#   3. 编解码。
+#
+# 关键概念：
+#   - draft KV 与 target KV 分开管理；
+#   - 需要与 resident MLA group 对齐。
+#
+# 注意：
+#   - 字段变更要同步 P/D 两端。
+# =============================================================================
+
 from __future__ import annotations
 
 import math

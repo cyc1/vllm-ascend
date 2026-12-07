@@ -15,6 +15,26 @@
 # limitations under the License.
 #
 
+# =============================================================================
+# 【源码阅读导读】SFA Remote D2H 包导出
+#
+# 文件职责：
+#   导出 SfaRemoteD2HConnector 及其 scheduler/worker 类型。
+#
+# 在整体链路中的位置：
+#   kv_transfer/__init__.py 注册时使用。
+#
+# 阅读顺序 / 关键类：
+#   1. 导出列表；
+#   2. 模块级别名。
+#
+# 关键概念：
+#   - 该路径使用独立 MemFabric 协议，不复用 V2 Pull/Push。
+#
+# 注意：
+#   - 保持导出稳定。
+# =============================================================================
+
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 
 

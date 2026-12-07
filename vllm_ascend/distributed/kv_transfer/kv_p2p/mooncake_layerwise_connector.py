@@ -1,5 +1,45 @@
 # mypy: ignore-errors
 # SPDX-License-Identifier: Apache-2.0
+# =============================================================================
+# 【源码阅读导读】MooncakeLayerwiseConnector：旧版逐层 Push（D 先发起）连接器
+#
+# 文件职责：
+#   实现 PD 分离下的“逐层推送”模式：Decode(D) 先分配 block 并把目标拓扑/block ids
+#   异步 POST 到 proxy 的 /v1/metaserver；Prefill(P) 收到带 do_remote_decode 的请求后，
+#   在每层计算完成时通过 Mooncake TransferEngine 的 batch_transfer_sync_write 把该层
+#   KV 写到 D，实现传输与后续层计算重叠。
+#
+# 在整体链路中的位置：
+#   旧版 V1 连接器，与 V2 包 kv_p2p/mooncake/ 中的 Push 路径
+#   （push_scheduler.py / push_worker.py）对应，V2 Push 正在替代本文件。
+#   本文件仍是自包含单体实现，内部也处理 SFA C8 打包缓存、Mamba/注意力混合、
+#   KV 量化与 pd_head_ratio>1 的 head 重排。
+#
+# 阅读顺序 / 关键类：
+#   1. MooncakeLayerwiseConnector（门面）→ 看 bind_connector_metadata 里提前
+#      prepare_layerwise_step 的特殊约定
+#   2. MooncakeLayerwiseConnectorScheduler：D 侧 update_state_after_alloc 里 POST
+#      metaserver；P 侧 build_connector_meta 生成逐 chunk 的发送任务
+#   3. MooncakeLayerwiseConnectorWorker：register_kv_caches 建 LayerMetadata；
+#      prepare_layerwise_step 预计算 block 映射；save_kv_layer 逐层提交写
+#   4. KVCacheSendingLayerThread（P 侧写线程）与 KVCacheRecvingLayerThread（D 侧
+#      接收/完成统计线程）
+#
+# 关键概念：
+#   - 与 Pull 相反：D 先分配，P 主动 WRITE 到 D；P 的 request_finished 不延迟释放。
+#   - metaserver：proxy 提供的 HTTP 端点，D 用它把 cache layout 与目标 block 告知 P。
+#   - LayerMetadata：每个 layer 的 tensor_group_idx / base_addr / block_len /
+#     block_size_scale，P 写 D 时据此算源/目的地址。
+#   - SendTask：一次逐层写任务，携带当前层 tensor、NPU event、按 group 的 block
+#     table/长度；KVCacheSendingLayerThread 消费它。
+#   - SFA C8：把量化 NoPE、BF16 RoPE、scale 打包进单块连续字节张量，整块原样传输。
+#
+# 注意：
+#   - P 侧不支持抢占（依赖请求不被抢占的假设），取消请求的释放时机与 Pull 不同。
+#   - metaserver POST 使用线程池，P 的完成可能占住线程，需关注线程池耗尽风险。
+#   - 逐层写的正确性依赖 NPU event 与 resharding_stream 的同步，读 _transfer_kv_cache
+#     时重点看 wait_event.synchronize / stream.synchronize 的分支。
+# =============================================================================
 import contextlib
 import copy
 import hashlib
@@ -214,6 +254,10 @@ class SizedDict(OrderedDict):
             return value
 
 
+# 【阅读提示】P 侧逐层写线程：消费 SendTask 队列，按 (remote_host, rpc_port) 聚合
+# 同一会话的 src/dst/length，再调用 batch_transfer_sync_write 一次性写多层；
+# 完成到最后一层时通过 callback_func 向 D 发 DONE。pd_head_ratio>1 或量化层会先在
+# resharding_stream 上把 head 重排/量化结果拷进 k_buffer/v_buffer 再发送。
 class KVCacheSendingLayerThread(threading.Thread):
     def __init__(
         self,
@@ -580,6 +624,9 @@ class KVCacheSendingLayerThread(threading.Thread):
         return "; ".join(transfer_errors) if transfer_errors else None
 
 
+# 【阅读提示】D 侧接收线程主要做控制面：监听 ZMQ 端口，接收 P 每层/最终的 DONE 与
+# 失败信号，按 trans_count 累计完成度并维护 done_requests / failed_requests。
+# 它不执行 H2D 拷贝——数据已由 P 直接 WRITE 进 D 的 KV cache。
 class KVCacheRecvingLayerThread(threading.Thread):
     def __init__(
         self,
@@ -747,6 +794,11 @@ class MooncakeLayerwiseConnectorMetadata(KVConnectorMetadata):
         )
 
 
+# 【阅读提示】MooncakeLayerwiseConnector 门面。两个特殊属性值得注意：
+# requires_full_blocks_on_update_after_alloc = True 表示 D 在 update_state 阶段就要
+# 拿到完整 block；supports_layerwise_buffer_reuse = True 表示可与共享 buffer 的
+# 其它连接器协作。bind_connector_metadata 会在 forward 前调用 prepare_layerwise_step，
+# 因为逐层写需要在计算开始前就确定 block 映射与计数。
 class MooncakeLayerwiseConnector(KVConnectorBase_V1, SupportsHMA):
     requires_full_blocks_on_update_after_alloc = True
     supports_layerwise_buffer_reuse = True
@@ -867,6 +919,10 @@ class MooncakeLayerwiseConnector(KVConnectorBase_V1, SupportsHMA):
         pass
 
 
+# 【阅读提示】scheduler 同时扮演两种角色：D 侧（do_remote_prefill）把本地 block ids
+# 与拓扑打包 POST 到 metaserver；P 侧（do_remote_decode）把请求记入
+# _reqs_need_send_layerwise，并在 build_connector_meta 中按 chunk 生成发送任务。
+# 注意 request_finished 恒返回 False：逐层 Push 下 P 不需要延迟释放。
 class MooncakeLayerwiseConnectorScheduler:
     """Implementation of Scheduler side methods"""
 
@@ -970,6 +1026,8 @@ class MooncakeLayerwiseConnectorScheduler:
                 trimmed_block_ids.append(list(group_block_ids))
         return tuple(trimmed_block_ids)
 
+    # 【阅读提示】D 侧入口：返回可拉取的 prompt token 数（异步）。P 侧收到
+    # do_remote_decode 时只做 trunk 截断，不返回命中 token——因为 KV 由 P 主动推送。
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
         """
         For remote prefill, pull all prompt blocks from remote
@@ -1005,6 +1063,10 @@ class MooncakeLayerwiseConnectorScheduler:
         # No remote prefill for this request.
         return 0, False
 
+    # 【阅读提示】这里体现 Layerwise 与 Pull 的最大差异：D（do_remote_prefill）把
+    # 目标 block ids、block_size、引擎/端口、TP/PCP/DCP 规模整理成消息，通过线程池
+    # POST 到 proxy 的 metaserver，让 P 后续能反向找到 D；P（do_remote_decode）则只
+    # 记录 SendReqInfo，等 build_connector_meta 按 step 生成发送任务。
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
         params = request.kv_transfer_params
         logger.debug(
@@ -1179,6 +1241,8 @@ class MooncakeLayerwiseConnectorScheduler:
                 if retry == 3:
                     raise e
 
+    # 【阅读提示】逐层 Push 下 P 不延迟释放：写入由 P 主动完成，block 可立即回收。
+    # 这与 Pull/D2RH 的 delay_free_blocks 策略不同，也是取消请求语义差异的来源。
     def request_finished(
         self,
         request: "Request",
@@ -1204,6 +1268,10 @@ class MooncakeLayerwiseConnectorScheduler:
         return False, None
 
 
+# 【阅读提示】worker 负责把逐层写落到具体地址：register_kv_caches 建立
+# layer_name → LayerMetadata（base_addr/block_len/block_size_scale/group）并注册
+# 内存区间；prepare_layerwise_step 在 forward 前把 ReqMeta 展开成 kernel block 映射；
+# save_kv_layer 在每层写完时组装 SendTask 交给 KVCacheSendingLayerThread。
 class MooncakeLayerwiseConnectorWorker:
     """Implementation of Worker side methods"""
 
@@ -1386,6 +1454,10 @@ class MooncakeLayerwiseConnectorWorker:
             if ret_value != 0:
                 raise RuntimeError("Mooncake memory registration failed. ")
 
+    # 【阅读提示】注册阶段同时完成三件事：识别 Mamba/注意力混合与 SFA C8 打包层；
+    # 为每层生成 LayerMetadata 并记录 kernel_block_size_scale（逻辑块→物理块倍率）；
+    # 收集需要注册的 base 地址与长度。SFA C8 层要求单块连续张量，直接整块传输；
+    # 量化/head 重排层会额外准备 k_buffer/v_buffer 作为中转。
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """Register the KV Cache data."""
         layer2group_ids: dict[str, int] = {}
@@ -1792,6 +1864,10 @@ class MooncakeLayerwiseConnectorWorker:
                 self.request_map[external_req_id] = req_id
                 self._recving_metadata[req_id] = meta
 
+    # 【阅读提示】P 侧在 forward 前预计算：把每个请求的远端 block 按 group 展开，
+    # 经 _get_kv_split_metadata / _get_kv_split_metadata_for_mamba 得到 (host, port)
+    # → block 映射，再转成 kernel block ids 与 trans_count 写回 metadata；
+    # pd_head_ratio>1 时还会为需要重排的 group 建 block table/长度张量。
     def prepare_layerwise_step(self, metadata: MooncakeLayerwiseConnectorMetadata) -> None:
         """Prepare layerwise hooks once, when metadata is bound before forward."""
         self.current_layer = 0
@@ -1886,6 +1962,9 @@ class MooncakeLayerwiseConnectorWorker:
         cache_write_event.record()
         self._cache_write_events[self.current_layer] = cache_write_event
 
+    # 【阅读提示】每层计算完成时调用：优先使用 on_kv_cache_written 记录的 scatter
+    # event 保证只传已写完的数据；随后按层取 k/v（或量化/打包 C8 张量）填入 SendTask，
+    # 投递到发送线程。末尾层会触发 chunk_finish 与 DONE 信号。
     def save_kv_layer(
         self,
         layer_name: str,

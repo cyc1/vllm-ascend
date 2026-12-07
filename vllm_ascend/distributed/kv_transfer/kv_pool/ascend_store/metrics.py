@@ -1,6 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 
+# =============================================================================
+# 【源码阅读导读】AscendStore 指标
+#
+# 文件职责：
+#   定义 AscendStoreKVConnectorStats / AscendStorePromMetrics。
+#
+# 在整体链路中的位置：
+#   AscendStoreConnector.get_kv_connector_stats/build_prom_metrics 使用。
+#
+# 阅读顺序 / 关键类：
+#   1. 操作耗时/次数统计；
+#   2. clone_and_reset；
+#   3. Prometheus 指标。
+#
+# 关键概念：
+#   - 统计按 TP/worker 聚合；
+#   - 指标 label 需要区分 backend/connector。
+#
+# 注意：
+#   - worker 侧重复计数问题在 TP>1 时仍存在，解读时注意。
+# =============================================================================
+
 from dataclasses import dataclass
 from statistics import fmean
 from typing import Any

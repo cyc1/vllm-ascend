@@ -2,6 +2,30 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Bridge HiSparse-owned pages to the AscendStore whole-block connector."""
 
+# =============================================================================
+# 【源码阅读导读】HiSparse 池化布局
+#
+# 文件职责：
+#   识别 HiSparse cache layout，规划 AscendStore 的传输视图与 pool key namespace。
+#
+# 在整体链路中的位置：
+#   AscendStoreConnector / AscendMultiConnector 的 HiSparse 组合路径使用。
+#
+# 阅读顺序 / 关键类：
+#   1. has_hisparse_cache_layout / is_hisparse_ascendstore_enabled；
+#   2. build_pool_key_namespace；
+#   3. HiSparseTransferLayout / plan_hisparse_store_views；
+#   4. aligned_hisparse_allocation_config。
+#
+# 关键概念：
+#   - Host Source + Device Indexer 双区域；
+#   - aligned allocation：按 HiSparse 页对齐；
+#   - namespace：避免普通池对象与 HiSparse 对象混用。
+#
+# 注意：
+#   - 布局/namespace 变更需要同步 P/D 与池写入方。
+# =============================================================================
+
 from __future__ import annotations
 
 import hashlib

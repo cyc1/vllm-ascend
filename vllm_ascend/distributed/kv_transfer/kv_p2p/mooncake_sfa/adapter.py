@@ -5,6 +5,29 @@ The manager owns all Host and hot KV. This adapter owns only transfer views,
 bounded landing descriptors and the PD-to-decode readiness bookkeeping.
 """
 
+# =============================================================================
+# 【源码阅读导读】SFA Host KV 适配
+#
+# 文件职责：
+#   把 SparseKVOffloadManager 的主机池包装成 MooncakeSFAHostKV，
+#   并维护 PDState 的绑定/提交/回滚状态。
+#
+# 在整体链路中的位置：
+#   Mooncake SFA worker 的 staging/landing 逻辑使用。
+#
+# 阅读顺序 / 关键类：
+#   1. MooncakeSFAHostKV：device register / append reads / land；
+#   2. MooncakeSFAPDState：bind/update/record_received/prepare/commit。
+#
+# 关键概念：
+#   - host KV：主 KV 落在主机池，indexer 落 HBM；
+#   - landing：把 staging 数据落进 Host 目标；
+#   - binding：Copy-SFA 的固定槽位。
+#
+# 注意：
+#   - 请求取消/失败要回滚绑定，避免槽位泄漏。
+# =============================================================================
+
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence

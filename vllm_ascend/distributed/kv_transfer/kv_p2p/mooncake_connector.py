@@ -1,4 +1,46 @@
 # SPDX-License-Identifier: Apache-2.0
+# =============================================================================
+# 【源码阅读导读】MooncakeConnectorV1：旧版单体式 P2P（PD 分离）连接器
+#
+# 文件职责：
+#   用一个文件承载 PD 分离所需的全部逻辑：scheduler 侧的元数据/准入/延迟释放，
+#   worker 侧的 KV cache 注册、分片计算、Mooncake TransferEngine 批量 READ，
+#   以及 P/D 两侧的发送/接收常驻线程。
+#
+# 在整体链路中的位置：
+#   属于旧版 V1 连接器，注册名通常是 MooncakeConnectorV1；上层由
+#   AscendMultiConnector / kv_transfer 工厂选择。V2 推荐路径已拆分为
+#   kv_p2p/mooncake/ 包（connector + base_scheduler/base_worker + pull/push 子类），
+#   本文件与 V2 的 Pull 路径在功能上高度重复，只是把所有实现挤在同一模块里。
+#   阅读时可对照 V2：本文件 MooncakeConnectorScheduler ≈ base_scheduler + pull_scheduler，
+#   MooncakeConnectorWorker ≈ base_worker + pull_worker。
+#
+# 阅读顺序 / 关键类：
+#   1. 先看 MooncakeConnector（门面，按 role 创建 scheduler 或 worker）
+#   2. MooncakeConnectorScheduler：get_num_new_matched_tokens → update_state_after_alloc
+#      → build_connector_meta → request_finished（P 侧延迟释放 / D 侧声明待拉取）
+#   3. MooncakeConnectorWorker：register_kv_caches（建元数据、注册内存）→ start_load_kv
+#      （算分片、投递任务）
+#   4. KVCacheSendingThread（P 侧 ROUTER：响应 GET_META、收 DONE_RECVING）
+#   5. KVCacheRecvingThread（D 侧：ZMQ 取元数据后用 TransferEngine READ）
+#
+# 关键概念：
+#   - kv_producer = Prefill(P)，kv_consumer = Decode(D)；P 产出 KV，D 主动拉取。
+#   - 延迟释放：P 在 request_finished 中返回 delay_free_blocks=True，等 D 发
+#     DONE_RECVING 后才释放 block；超时由 KVCacheTaskTracker 强制回收。
+#   - ReqMeta：scheduler 传给 worker 的传输描述，含本地/远端 block ids、对端端口、
+#     对端 TP/PCP/DCP 拓扑、prompt block 数等。
+#   - MooncakeAgentMetadata：P worker 广播给 D 的 cache layout（每层基址、block
+#     stride/len、group→layer 映射），D 据此计算地址。
+#   - group_pulls：按 KV cache group 与远端 TP rank 展开的拉取计划，是分片逻辑核心。
+#   - 与 V2 不同，本文件同时内联了 SFA/C8、Mamba、混合注意力和 reformat 处理。
+#
+# 注意：
+#   - 文件很长，建议只看类/方法签名与上面的关键方法，不要逐行读。
+#   - TP/PCP/DCP/PP 的分片组合很多，_get_kv_split_metadata 与 _get_group_pulls_metadata
+#     是理解地址映射的关键，其余多为边界处理。
+#   - 该文件是兼容存量，不要把它当作新代码的参考实现，优先读 V2 包。
+# =============================================================================
 import contextlib
 import copy
 import hashlib
@@ -268,6 +310,10 @@ class KVCacheTaskTracker:
         return expired_requests
 
 
+# 【阅读提示】KVCacheSendingThread 是 P 侧常驻线程：每个 (pp,pcp,tp) rank 独占一个
+# ZMQ ROUTER 端口，对外提供两点服务——① 响应 D 的 GET_META_MSG 返回本 rank 的
+# MooncakeAgentMetadata；② 接收 D 的 DONE_RECVING_MSG，累计到 quorum 后把 P 请求
+# 标记为发送完成。真正的 KV READ/WRITE 不在这里做，这里只负责控制面。
 class KVCacheSendingThread(threading.Thread):
     def __init__(
         self,
@@ -432,6 +478,10 @@ class KVCacheSendingThread(threading.Thread):
                 )
 
 
+# 【阅读提示】KVCacheRecvingThread 是 D 侧数据传输线程：接收 start_load_kv 投递的任务，
+# 先通过 ZMQ 向 P 的 ROUTER 请求 handshake metadata（基址/stride/拓扑），再按本地与
+# 远端 TP/PCP/DCP 关系拆分 block 与地址，最后用 global_te（Mooncake TransferEngine）
+# 提交批量 READ。完成/失败结果通过 task_tracker 由 get_transfer_results 汇总。
 class KVCacheRecvingThread(threading.Thread):
     def __init__(
         self,
@@ -1629,6 +1679,10 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         )
 
 
+# 【阅读提示】MooncakeConnector 是旧版 V1 的门面：只按 role 把 vLLM 的 V1 接口
+# 转发给 MooncakeConnectorScheduler（SCHEDULER）或 MooncakeConnectorWorker（WORKER）。
+# 它自身不实现传输逻辑，真正的复杂度都在后面两个类和两个线程里；
+# 对照 V2 的 kv_p2p/mooncake/connector.py 可以看到同样的门面模式。
 class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
@@ -1763,6 +1817,10 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_scheduler.set_xfer_handshake_metadata_from_workers(metadata)
 
 
+# 【阅读提示】MooncakeConnectorScheduler 是 scheduler 侧核心，只做元数据与准入，
+# 不碰数据面。它维护三类状态：_reqs_need_recv（D 待拉取）、_reqs_need_send（P 待延迟
+# 释放）、_reqs_in_batch（本 step 参与传输的请求）。port 基址按 DP index/Tp/PP/PCP
+# 推导，必须与 worker 侧 handshake_port 的算法保持一致。
 class MooncakeConnectorScheduler:
     """Implementation of Scheduler side methods"""
 
@@ -1951,6 +2009,10 @@ class MooncakeConnectorScheduler:
         if params is not None and params.get("do_remote_decode") and self.need_truncate:
             self._truncate_request_for_prefill(request)
 
+    # 【阅读提示】D 侧入口：只有 do_remote_prefill 的请求才会命中，返回 prompt 中
+    # 尚未计算的 token 数，并声明“异步加载”（第二个返回值 True），让 vLLM 在
+    # scheduler step 之间去拉 KV，而不是阻塞调度循环。状态组/压缩缓存的实际
+    # 可传输 token 数由 _state_prefill_token_count 截断。
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
         """
         For remote prefill, pull all prompt blocks from remote
@@ -1988,6 +2050,10 @@ class MooncakeConnectorScheduler:
         # No remote prefill for this request.
         return 0, False
 
+    # 【阅读提示】D 侧把 (request, 未哈希 block, 全量 block, 外部 token 数) 记入
+    # _reqs_need_recv，供 build_connector_meta 生成 ReqMeta；同时立刻把
+    # do_remote_prefill 置 False，保证一个请求只触发一次拉取。num_external_tokens==0
+    # 时仍会记录空 block，用于后续向 P 发送完成信号释放 KV。
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
         params = request.kv_transfer_params
         logger.debug(
@@ -2017,6 +2083,8 @@ class MooncakeConnectorScheduler:
             # Only trigger 1 KV transfer per request.
             params["do_remote_prefill"] = False
 
+    # 【阅读提示】把本步的 _reqs_need_recv / _reqs_need_send / _reqs_in_batch 打包成
+    # MooncakeConnectorMetadata 交给 worker，并在打包后立即清空，避免重复调度。
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,
@@ -2046,6 +2114,11 @@ class MooncakeConnectorScheduler:
 
         return meta
 
+    # 【阅读提示】P 侧延迟释放的关键：仅当请求因长度上限结束（FINISHED_LENGTH_CAPPED）
+    # 且带 do_remote_decode 时，才把需要传输的 prompt block 记录下来并返回
+    # delay_free_blocks=True，同时把 remote_block_ids / 对端端口 / 拓扑写进
+    # kv_transfer_params 交给 proxy 转发给 D。D 侧若被拒绝，也会走这里补发空接收，
+    # 以便 P 能正常释放。
     def request_finished(
         self,
         request: "Request",
@@ -2159,6 +2232,10 @@ class MooncakeConnectorScheduler:
         self.set_xfer_handshake_metadata_from_workers(metadata)
 
 
+# 【阅读提示】MooncakeConnectorWorker 是数据面主体：register_kv_caches 把所有层的
+# 基址/stride/block 长度整理成 MooncakeAgentMetadata 并注册到 TransferEngine，
+# 再按 kv_role 启动发送线程（P）或接收线程（D）。start_load_kv 负责把 scheduler
+# 下发的 ReqMeta 展开成逐个 (shard, 远端 TP rank) 的拉取任务。
 class MooncakeConnectorWorker:
     """Implementation of Worker side methods"""
 
@@ -2669,6 +2746,12 @@ class MooncakeConnectorWorker:
 
         return ptrs, lengths
 
+    # 【阅读提示】注册分三步：① 建 group→layer 索引，逐层记录 base_addr /
+    # block_len / block_stride / block_size_scale（后者用于压缩缓存等逻辑块与
+    # 物理块的倍率）；② 按 Mamba/混合/普通三种情况选择注册区间并调用
+    # global_te.register_buffer（普通路径会按底层 storage 合并，规避 HCCL 区间上限）；
+    # ③ 生成 MooncakeAgentMetadata 作为 handshake 元数据，然后启动 P 的发送线程
+    # 或 D 的接收线程，并等待 ready_event。
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """Register the KV Cache data."""
         self.use_mla = self.vllm_config.model_config.is_deepseek_mla
@@ -4056,6 +4139,11 @@ class MooncakeConnectorWorker:
 
         return (local_block_ids,), (remote_block_ids,)
 
+    # 【阅读提示】D 侧任务展开：先把每个请求的 block 拆成 (shard, 远端 TP rank)
+    # 组合，再由 _get_kv_split_metadata / _get_group_pulls_metadata 计算
+    # remote_handshake_port、local/remote block ids 和 group_pulls；随后逐端口调用
+    # kv_recv_thread.add_request，最后一个组合标记 all_task_done。P 侧则把需要延迟
+    # 释放的请求交给发送线程，未参与传输的 PCP 副本直接本地完成。
     def start_load_kv(self, metadata: MooncakeConnectorMetadata):
         """Start loading KV blocks from remote engine."""
         for req_id in metadata.reqs_in_batch:

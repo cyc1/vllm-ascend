@@ -1,6 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 """Persistent DSpark prefix pages in the existing AscendStore backend."""
 
+# =============================================================================
+# 【源码阅读导读】DSpark 前缀缓存
+#
+# 文件职责：
+#   在 SFA/DSpark 场景下保存/恢复 target 与 draft 的联合前缀。
+#
+# 在整体链路中的位置：
+#   AscendStoreConnector.configure_dspark_prefix_cache 启用。
+#
+# 阅读顺序 / 关键类：
+#   1. DSparkPrefixKeys；
+#   2. DSparkPrefixCache.save/restore；
+#   3. 页级索引。
+#
+# 关键概念：
+#   - target/draft 必须来自同一 store；
+#   - 需要保留最终 prompt block 供重算。
+#
+# 注意：
+#   - 只支持特定模型/层布局；不匹配时返回 None。
+# =============================================================================
+
 from __future__ import annotations
 
 import hashlib
