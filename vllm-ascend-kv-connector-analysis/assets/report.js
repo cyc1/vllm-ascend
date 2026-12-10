@@ -41,37 +41,37 @@
       state: { useMaxWidth: false },
       er: { useMaxWidth: false },
       themeVariables: {
-        primaryColor: '#e8f1fb',
-        primaryTextColor: '#111827',
-        primaryBorderColor: '#0b63c5',
-        secondaryColor: '#e6f5f2',
-        secondaryTextColor: '#111827',
-        secondaryBorderColor: '#0b8f7d',
-        tertiaryColor: '#f6f8fb',
-        tertiaryTextColor: '#111827',
-        tertiaryBorderColor: '#dfe4ec',
-        lineColor: '#6b7a90',
-        textColor: '#111827',
-        mainBkg: '#ffffff',
-        nodeBorder: '#0b63c5',
-        clusterBkg: '#f8fafc',
-        clusterBorder: '#dfe4ec',
-        edgeLabelBackground: '#ffffff',
-        actorBkg: '#e8f1fb',
-        actorBorder: '#0b63c5',
-        actorTextColor: '#111827',
-        actorLineColor: '#8a99ad',
-        signalColor: '#4b5a70',
-        signalTextColor: '#111827',
-        labelBoxBkgColor: '#e8f1fb',
-        labelBoxBorderColor: '#0b63c5',
-        labelTextColor: '#111827',
-        loopTextColor: '#111827',
-        noteBkgColor: '#fff8ed',
-        noteBorderColor: '#a15c07',
-        noteTextColor: '#111827',
-        activationBkgColor: '#e6f5f2',
-        activationBorderColor: '#0b8f7d',
+        primaryColor: '#16243a',
+        primaryTextColor: '#e6edf7',
+        primaryBorderColor: '#5aa9ff',
+        secondaryColor: '#12302d',
+        secondaryTextColor: '#e6edf7',
+        secondaryBorderColor: '#4fd1c5',
+        tertiaryColor: '#101826',
+        tertiaryTextColor: '#e6edf7',
+        tertiaryBorderColor: '#2a3a52',
+        lineColor: '#7c8da6',
+        textColor: '#e6edf7',
+        mainBkg: '#121a28',
+        nodeBorder: '#5aa9ff',
+        clusterBkg: '#0f1724',
+        clusterBorder: '#2a3a52',
+        edgeLabelBackground: '#121a28',
+        actorBkg: '#16243a',
+        actorBorder: '#5aa9ff',
+        actorTextColor: '#e6edf7',
+        actorLineColor: '#5b6b82',
+        signalColor: '#a9b8cc',
+        signalTextColor: '#e6edf7',
+        labelBoxBkgColor: '#16243a',
+        labelBoxBorderColor: '#5aa9ff',
+        labelTextColor: '#e6edf7',
+        loopTextColor: '#e6edf7',
+        noteBkgColor: '#2a2118',
+        noteBorderColor: '#f0b35b',
+        noteTextColor: '#f3e3c8',
+        activationBkgColor: '#12302d',
+        activationBorderColor: '#4fd1c5',
         sequenceNumberColor: '#ffffff',
         fontSize: '14px'
       }
@@ -185,8 +185,50 @@
     });
   }
 
+  /* ---------- Lightweight JSON syntax highlighting ---------- */
+  function escapeHtml(text) {
+    return text
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  function highlightJson(text) {
+    var re = /("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|([{}\[\],:])/g;
+    var out = '';
+    var last = 0;
+    var match;
+    while ((match = re.exec(text))) {
+      out += escapeHtml(text.slice(last, match.index));
+      if (match[1] !== undefined) {
+        var isKey = !!match[2];
+        out += '<span class="' + (isKey ? 'tok-key' : 'tok-str') + '">' + escapeHtml(match[1]) + '</span>';
+        if (match[2]) out += '<span class="tok-punc">' + escapeHtml(match[2]) + '</span>';
+      } else if (match[3] !== undefined) {
+        out += '<span class="tok-bool">' + match[3] + '</span>';
+      } else if (match[4] !== undefined) {
+        out += '<span class="tok-num">' + match[4] + '</span>';
+      } else if (match[5] !== undefined) {
+        out += '<span class="tok-punc">' + match[5] + '</span>';
+      }
+      last = re.lastIndex;
+    }
+    out += escapeHtml(text.slice(last));
+    return out;
+  }
+
+  function initCodeHighlight() {
+    var blocks = document.querySelectorAll('pre.code-block[data-lang="json"]');
+    Array.prototype.forEach.call(blocks, function (block) {
+      if (block.dataset.highlighted === '1') return;
+      block.innerHTML = '<code>' + highlightJson(block.textContent) + '</code>';
+      block.dataset.highlighted = '1';
+    });
+  }
+
   function boot() {
     initMermaid();
+    initCodeHighlight();
     initProgress();
     initToc();
     initFigureNumbers();
